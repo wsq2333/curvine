@@ -1925,6 +1925,65 @@ fn postgres_batch_cancel_and_concurrent_completion_share_one_task_view() {
 }
 
 #[test]
+fn postgres_batch_live_delay_only_advances_shared_deadlines() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    for id in ["one", "two"] {
+        let (input, paths) = batch_manifest(id, &["shared"]);
+        store.admit(input, paths, 1, false).unwrap();
+        store.advance(2).unwrap();
+    }
+    let file = store.claim(60000, 2, 1).unwrap().pop().unwrap();
+    let mut settings = admin_client(&url).unwrap();
+    let mut reporter = admin_client(&url).unwrap();
+    // PostgreSQL now() stays fixed throughout this transaction. READ COMMITTED
+    // sees each change made by the other session without wall-clock sleeps.
+    let mut tx = reporter.transaction().unwrap();
+    tx.batch_execute("set transaction isolation level read committed")
+        .unwrap();
+    settings.batch_execute("set lock_timeout='2s'").unwrap();
+    for (bytes, delay, expected) in [
+        (1_i64, None, 500_i64),
+        (2, Some(100_i32), 100),
+        (3, Some(500), 100),
+        (4, Some(20), 20),
+        (5, Some(0), 0),
+    ] {
+        if let Some(delay) = delay {
+            assert_eq!(
+                settings
+                    .execute(
+                        "update transfer_load_maintenance set summary_delay_ms=$1 where singleton",
+                        &[&delay],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        tx.execute(
+            "update transfer_load_files set bytes=$1 where id=$2",
+            &[&bytes, &file.id],
+        )
+        .unwrap();
+        let deadlines: Vec<i64> = tx
+            .query(
+                "select (extract(epoch from (next_check-now()))*1000)::bigint
+                 from transfer_load_runs",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(deadlines, [expected, expected]);
+    }
+    tx.commit().unwrap();
+}
+
+#[test]
 fn postgres_batch_summary_delay_upgrades_once_and_survives_restart() {
     let Some((url, _schema)) = test_store_url() else {
         return;
