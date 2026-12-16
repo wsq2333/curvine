@@ -241,6 +241,10 @@ pub(super) const HAS_CANCEL_RETRY: &str = "
 select exists(select 1 from pg_attribute where attrelid='transfer_load_files'::regclass
               and attname='cancel_retry' and not attisdropped)";
 
+pub(super) const HAS_SUMMARY_DELAY: &str = "
+select exists(select 1 from pg_attribute where attrelid='transfer_load_maintenance'::regclass
+              and attname='summary_delay_ms' and not attisdropped)";
+
 pub(super) const DEFER_PAGE: &str =
     "update transfer_load_pages set priority_at=now()+interval '500 milliseconds' where id=$1";
 

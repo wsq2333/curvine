@@ -135,6 +135,14 @@ impl LoadBatchStore for PostgresTransferStore {
                 tx.batch_execute(include_str!("postgres_batch_activity.sql"))
                     .map_err(postgres_err)?;
             }
+            let has_summary_delay: bool = tx
+                .query_one(sql::HAS_SUMMARY_DELAY, &[])
+                .map_err(postgres_err)?
+                .get(0);
+            if !has_summary_delay {
+                tx.batch_execute(include_str!("postgres_batch_summary_delay.sql"))
+                    .map_err(postgres_err)?;
+            }
             Ok(enable
                 || tx
                     .query_opt(sql::HAS_RETAINED_RUNS, &[])

@@ -1925,6 +1925,58 @@ fn postgres_batch_cancel_and_concurrent_completion_share_one_task_view() {
 }
 
 #[test]
+fn postgres_batch_summary_delay_upgrades_once_and_survives_restart() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let mut db = admin_client(&url).unwrap();
+    db.batch_execute(include_str!("../src/transfer/postgres_batch_load.sql"))
+        .unwrap();
+    db.batch_execute(include_str!("../src/transfer/postgres_batch_activity.sql"))
+        .unwrap();
+    let delay = |db: &mut Client| -> i32 {
+        db.query_one(
+            "select summary_delay_ms from transfer_load_maintenance where singleton",
+            &[],
+        )
+        .unwrap()
+        .get(0)
+    };
+    // An existing activity trigger must be upgraded even while draining.
+    assert!(!store.configure(false).unwrap());
+    assert_eq!(delay(&mut db), 500);
+    assert!(db
+        .execute(
+            "update transfer_load_maintenance set summary_delay_ms=-1",
+            &[]
+        )
+        .is_err());
+    db.execute(
+        "update transfer_load_maintenance set summary_delay_ms=0",
+        &[],
+    )
+    .unwrap();
+    drop(store);
+    let reopened = PostgresTransferStore::open(&url).unwrap();
+    assert!(reopened.configure(true).unwrap());
+    assert_eq!(delay(&mut db), 0);
+
+    let (input, paths) = batch_manifest("upgrade", &["a"]);
+    let job = reopened.admit(input, paths, 1, false).unwrap();
+    reopened.advance(1).unwrap();
+    let file = reopened.claim(60000, 2, 1).unwrap().pop().unwrap();
+    reopened
+        .complete_files(vec![(file.job.job_id, 64)])
+        .unwrap();
+    reopened.advance(1).unwrap();
+    assert_eq!(
+        reopened.get_transfer(&job.job_id).unwrap().unwrap().state,
+        TransferState::Completed
+    );
+}
+
+#[test]
 fn postgres_batch_upgrades_existing_store_while_draining() {
     let Some((url, _schema)) = test_store_url() else {
         return;
