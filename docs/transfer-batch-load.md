@@ -53,3 +53,36 @@ Zero makes affected summaries eligible immediately. The scheduler still has to p
 - **Cold read.** Auto-cache submits a background hint. A busy client can drop the hint, or the copy can exhaust its retries. The foreground UFS read can still succeed, and a later miss can trigger another fill.
 - **Explicit prewarm.** A file list produces one queryable job. Successful files remain usable if another file fails. A finished job reports `Completed` when no file failed, `PartialSuccess` when failures coexist with loaded or skipped files, and `Failed` when every file failed. Inspect the task results to identify missing files before relying on full cache coverage.
 - **Cancellation.** A copy continues while another active job needs it. When the last consumer cancels, Transfer retries Worker cancellation until a terminal report or lease expiry. After expiry a partitioned Worker or delayed submission may still publish the old copy. Confirm the old Worker has stopped, or choose a distinct target, before reusing the path for different content or copy options.
+
+## Measure batch Load latency
+
+Use the histogram `transfer_batch_duration_us{operation,phase,result}` on each
+Transfer instance. Operations and phases have fixed labels.
+
+| Operation | Phase | Measurement |
+| --- | --- | --- |
+| `hints` | `handler`, `prepare` | Handler including decode and response construction, and the nested validation and hint request assembly. Neither measures time queued on the connection before dispatch. |
+| `submit`, `advance` | `call`, `queue`, `worker` | Caller wait, time until a PostgreSQL worker starts the closure, and closure execution. A full maintenance tick includes work outside admission. |
+| `submit`, `advance` | `transaction`, `gate_wait`, `gate_held`, `write`, `commit` | Gated transaction, gate acquisition, approximate time from successful acquisition to transaction return including commit or rollback, writes, and commit call. |
+| `submit` | `idempotency`, `conflicts` | Lookup of a previous request and the target conflict query. |
+| `advance` | `select` | Selection of a pending job under the gate. |
+
+The usual results are `ok` and `error`. The transaction and gate-held phases
+distinguish a committed `replay` from a new submission and an `empty`
+admission from a successful claim. Empty means no candidate after a positive
+pending check. Another scheduler may have won the race, or capacity may be
+full. The caller also distinguishes `full`, `stopped`, `timeout` and a
+`dropped` reply channel. Only started closures report queue time
+(`result="started"`). A caller timeout can coexist with a successful commit.
+
+The histogram `transfer_batch_items{operation,kind}` records `received` and
+`accepted` files per decoded hints RPC (including replays, zero accepted on
+error), `conflict_rows` per successful query and `terminal_jobs` per completed
+summary check, including idle checks. Do not add nested phase durations or
+subtract percentiles. For mean batch submission gate time in milliseconds use
+
+```promql
+sum(rate(transfer_batch_duration_us_sum{operation="submit",phase="gate_wait",result="ok"}[5m]))
+/ sum(rate(transfer_batch_duration_us_count{operation="submit",phase="gate_wait",result="ok"}[5m]))
+/ 1000
+```

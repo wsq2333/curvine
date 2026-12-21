@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::metrics::BatchOp;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::RpcCode;
@@ -170,10 +171,17 @@ where
     fn handle(&self, msg: &Message) -> FsResult<Message> {
         match RpcCode::from(msg.code()) {
             RpcCode::SubmitTransfer => self.submit_transfer(msg),
-            RpcCode::SubmitLoadHints => {
-                let response = self.service.submit_load_hints(msg.parse_header()?)?;
-                Ok(Builder::success(msg).proto_header(response).build())
-            }
+            RpcCode::SubmitLoadHints => BatchOp::Hints.timed("handler", || {
+                let req: curvine_proto::SubmitLoadHintsRequest = msg.parse_header()?;
+                let received = req.sources.len();
+                let response = self.service.submit_load_hints(req);
+                let accepted = response
+                    .as_ref()
+                    .map_or(0, |r| r.results.iter().filter(|item| item.accepted).count());
+                BatchOp::Hints.items("received", received);
+                BatchOp::Hints.items("accepted", accepted);
+                Ok(Builder::success(msg).proto_header(response?).build())
+            }),
             RpcCode::GetTransferStatus => self.get_transfer_status(msg),
             RpcCode::RetryTransfer => self.retry_transfer(msg),
             RpcCode::ListTransfers => self.list_transfers(msg),

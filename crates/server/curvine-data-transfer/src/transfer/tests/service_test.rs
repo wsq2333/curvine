@@ -444,6 +444,27 @@ fn batch_hint_rpc_shares_a_manifest_and_rejects_stale_or_invalid_hints() {
     let mut old = hints;
     old.mount_fingerprint = "obsolete".into();
     assert!(send(old).is_err());
+    let text = curvine_metrics::Metrics::text_output().unwrap();
+    for (key, expected) in [
+        (
+            r#"transfer_batch_items_sum{kind="received",operation="hints"}"#,
+            6,
+        ),
+        (
+            r#"transfer_batch_items_sum{kind="accepted",operation="hints"}"#,
+            2,
+        ),
+        (
+            r#"transfer_batch_duration_us_count{operation="hints",phase="handler",result="ok"}"#,
+            2,
+        ),
+        (
+            r#"transfer_batch_duration_us_count{operation="hints",phase="prepare",result="error"}"#,
+            1,
+        ),
+    ] {
+        assert!(text.contains(&format!("{key} {expected}\n")), "{key}");
+    }
     for _ in 0..3 {
         store.advance(2).unwrap();
     }

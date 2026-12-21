@@ -1036,6 +1036,97 @@ fn batch_manifest(id: &str, names: &[&str]) -> (TransferJobRecord, Vec<(String, 
 }
 
 #[test]
+fn postgres_batch_metrics_follow_commit_replay_rollback_and_empty_admission() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = AsyncPostgresWorker::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let before = curvine_metrics::Metrics::text_output().unwrap();
+    let submit = |id, name| {
+        let (job, files) = batch_manifest(id, &[name]);
+        store.admit(job, files, 1, true)
+    };
+    let job = submit("metrics", "one").unwrap();
+    assert_eq!(job.job_id, submit("metrics", "one").unwrap().job_id);
+    assert!(submit("metrics", "different").is_err());
+    let (mut conflict, files) = batch_manifest("conflict", &["one"]);
+    conflict.tenant = "other".to_string();
+    assert!(matches!(
+        store.admit(conflict, files, 1, true),
+        Err(curvine_error::FsError::TransferTargetConflict(_))
+    ));
+    assert!(!store.advance(0).unwrap());
+    assert!(store.advance(1).unwrap());
+    store.request_cancel(&job.job_id, 1, 1000).unwrap();
+    store.advance(1).unwrap();
+    assert!(store
+        .get_transfer(&job.job_id)
+        .unwrap()
+        .unwrap()
+        .state
+        .is_terminal());
+    store.advance(1).unwrap();
+    drop(store); // Wait for worker observations published after replying.
+    let after = curvine_metrics::Metrics::text_output().unwrap();
+    let delta = |key: &str| {
+        let read = |text: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key))
+                .map_or(0, |v| v.trim().parse::<u64>().unwrap())
+        };
+        read(&after) - read(&before)
+    };
+    // Other parallel tests may contribute to these process-wide metrics.
+    for (op, phase, result, min) in [
+        ("submit", "queue", "started", 4),
+        ("submit", "worker", "error", 1),
+        ("submit", "gate_wait", "ok", 3),
+        ("submit", "gate_held", "error", 2),
+        ("submit", "transaction", "replay", 1),
+        ("submit", "idempotency", "ok", 3),
+        ("submit", "conflicts", "ok", 2),
+        ("submit", "write", "ok", 1),
+        ("submit", "commit", "ok", 2),
+        ("advance", "transaction", "empty", 1),
+        ("advance", "select", "ok", 2),
+        ("advance", "write", "ok", 1),
+    ] {
+        let key = format!(
+            "transfer_batch_duration_us_count{{operation=\"{op}\",phase=\"{phase}\",result=\"{result}\"}}"
+        );
+        assert!(delta(&key) >= min, "missing observations for {key}");
+    }
+    assert!(delta(r#"transfer_batch_items_sum{kind="conflict_rows",operation="submit"}"#) >= 1);
+    assert!(delta(r#"transfer_batch_items_sum{kind="terminal_jobs",operation="advance"}"#) >= 1);
+}
+
+#[test]
+fn postgres_batch_gate_timeout_records_wait_on_error() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let url = format!("{url}%20-c%20lock_timeout%3D250ms");
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let mut admin = admin_client(&url).unwrap();
+    let mut lock = admin.transaction().unwrap();
+    lock.query_one(
+        "select version from transfer_schema_version where id=1 for update",
+        &[],
+    )
+    .unwrap();
+    let (job, files) = batch_manifest("blocked", &["one"]);
+    assert!(store.admit(job.clone(), files.clone(), 1, true).is_err());
+    lock.rollback().unwrap();
+    let text = curvine_metrics::Metrics::text_output().unwrap();
+    assert!(text.contains(
+        r#"transfer_batch_duration_us_count{operation="submit",phase="gate_wait",result="error"}"#
+    ));
+    store.admit(job, files, 1, true).unwrap();
+}
+
+#[test]
 fn postgres_batch_status_pages_all_members_without_reading_the_manifest() {
     use std::collections::HashSet;
     use std::sync::Arc;

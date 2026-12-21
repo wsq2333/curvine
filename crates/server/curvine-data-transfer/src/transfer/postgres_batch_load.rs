@@ -16,8 +16,10 @@
 mod sql;
 
 use super::*;
+use crate::transfer::metrics::BatchOp;
 use crate::transfer::{BatchFile, BatchProbe, LoadBatchStore, BATCH_FILE_PREFIX, BATCH_RUN_PREFIX};
 use curvine_model::{TransferCommand, TransferProgress, TransferTaskCounts};
+use std::time::Duration;
 
 const CANCEL_CHUNK: i64 = 256;
 
@@ -27,6 +29,69 @@ const CANCEL_CHUNK: i64 = 256;
 const BATCH_OWNER: &str = "curvine:batch-load";
 pub(super) const MANIFEST_VERSION: u32 = 1;
 const SCHEMA: &str = include_str!("postgres_batch_load.sql");
+
+// Allocate once before BEGIN. Publish only after COMMIT or rollback on drop.
+struct GateTimings {
+    phases: Vec<(&'static str, Duration, bool)>,
+    acquired: Option<Instant>,
+    conflict_rows: Option<usize>,
+    outcome: &'static str,
+}
+
+impl GateTimings {
+    fn measure<T>(
+        &mut self,
+        phase: &'static str,
+        run: impl FnOnce() -> FsResult<T>,
+    ) -> FsResult<T> {
+        let start = Instant::now();
+        let result = run();
+        self.phases.push((phase, start.elapsed(), result.is_ok()));
+        result
+    }
+}
+
+impl PostgresTransferStore {
+    fn batch_transaction<T>(
+        &self,
+        op: BatchOp,
+        run: impl FnOnce(&mut Transaction<'_>, &mut GateTimings) -> FsResult<T>,
+    ) -> FsResult<T> {
+        let mut times = GateTimings {
+            phases: Vec::with_capacity(6),
+            acquired: None,
+            conflict_rows: None,
+            outcome: "ok",
+        };
+        let start = Instant::now();
+        let result = (|| {
+            let conn = self.conn()?;
+            let mut tx = conn.transaction().map_err(postgres_err)?;
+            times.measure("gate_wait", || lock_submission_gate(&mut tx))?;
+            times.acquired = Some(Instant::now());
+            let value = run(&mut tx, &mut times)?;
+            times.measure("commit", || tx.commit().map_err(postgres_err))?;
+            Ok(value)
+        })();
+        let end = Instant::now();
+        let outcome = if result.is_ok() {
+            times.outcome
+        } else {
+            "error"
+        };
+        op.observe("transaction", outcome, end.duration_since(start));
+        if let Some(locked) = times.acquired {
+            op.observe("gate_held", outcome, end.duration_since(locked));
+        }
+        if let Some(rows) = times.conflict_rows {
+            op.items("conflict_rows", rows);
+        }
+        for (phase, elapsed, ok) in times.phases {
+            op.observe(phase, if ok { "ok" } else { "error" }, elapsed);
+        }
+        result
+    }
+}
 
 fn scope(job: &TransferJobRecord, command: &TransferCommand) -> FsResult<String> {
     let mut mount: serde_json::Value =
@@ -186,12 +251,12 @@ impl LoadBatchStore for PostgresTransferStore {
         // Store bounded input pages atomically with admission. Planning can
         // then advance any page independently without rescanning the manifest.
         let pages = encode_pages(&files, size)?;
-        self.transaction(|tx| {
-            lock_submission_gate(tx)?;
-            if let Some(existing) =
-                select_job_by_request(tx, &job.submitter, &job.client_request_id)?
-            {
+        self.batch_transaction(BatchOp::Submit, |tx, times| {
+            if let Some(existing) = times.measure("idempotency", || {
+                select_job_by_request(tx, &job.submitter, &job.client_request_id)
+            })? {
                 if existing.command_json == job.command_json {
+                    times.outcome = "replay";
                     return Ok(existing);
                 }
                 return Err(FsError::common(
@@ -200,10 +265,12 @@ impl LoadBatchStore for PostgresTransferStore {
             }
             let (lo, hi) = child_path_bounds(&job.target_path);
             let ancestors: Vec<String> = ancestor_paths(&job.target_path);
-            for row in tx
-                .query(sql::CONFLICTS, &[&job.target_path, &lo, &hi, &ancestors])
-                .map_err(postgres_err)?
-            {
+            let rows = times.measure("conflicts", || {
+                tx.query(sql::CONFLICTS, &[&job.target_path, &lo, &hi, &ancestors])
+                    .map_err(postgres_err)
+            })?;
+            times.conflict_rows = Some(rows.len());
+            for row in rows {
                 let same_domain = row.get::<_, Option<&str>>(3) == Some(domain.as_str());
                 let compatible = row
                     .get::<_, Option<&str>>(2)
@@ -215,12 +282,14 @@ impl LoadBatchStore for PostgresTransferStore {
                     )));
                 }
             }
-            insert_job(tx, &stored)?;
-            tx.execute(sql::INSERT_RUN, &[&job.job_id, &domain, &template])
-                .map_err(postgres_err)?;
-            tx.execute(sql::INSERT_PAGES, &[&job.job_id, &pages, &cold])
-                .map_err(postgres_err)?;
-            Ok(job)
+            times.measure("write", || {
+                insert_job(tx, &stored)?;
+                tx.execute(sql::INSERT_RUN, &[&job.job_id, &domain, &template])
+                    .map_err(postgres_err)?;
+                tx.execute(sql::INSERT_PAGES, &[&job.job_id, &pages, &cold])
+                    .map_err(postgres_err)?;
+                Ok(job)
+            })
         })
     }
 
@@ -234,18 +303,19 @@ impl LoadBatchStore for PostgresTransferStore {
             .is_some();
         let mut progressed = false;
         if pending {
-            progressed = self.transaction(|tx| {
-                lock_submission_gate(tx)?;
-                let selected = tx
-                    .query_opt(sql::ADMIT_PENDING, &[&db_u64(max_jobs)?])
-                    .map_err(postgres_err)?;
+            progressed = self.batch_transaction(BatchOp::Advance, |tx, times| {
+                let selected = times.measure("select", || {
+                    tx.query_opt(sql::ADMIT_PENDING, &[&db_u64(max_jobs)?])
+                        .map_err(postgres_err)
+                })?;
                 if let Some(row) = selected {
                     let mut job = job_metadata(&row)?;
                     job.state = TransferState::Running;
                     job.updated_at = curvine_runtime::common::LocalTime::mills() as i64;
-                    update_job(tx, &job)?;
+                    times.measure("write", || update_job(tx, &job))?;
                     return Ok(true);
                 }
+                times.outcome = "empty";
                 Ok(false)
             })?;
         }
@@ -297,7 +367,9 @@ impl LoadBatchStore for PostgresTransferStore {
             .map_err(postgres_err)?;
             Ok(true)
         })?;
-        progressed |= self.refresh_batch_summary()?;
+        let (changed, terminal) = self.refresh_batch_summary()?;
+        BatchOp::Advance.items("terminal_jobs", usize::from(terminal));
+        progressed |= changed;
         // A busy scheduler can dispatch many batches per second. Pay the cost
         // of scanning retained terminal rows once a minute across all replicas.
         let gc_due = self
@@ -604,10 +676,10 @@ impl LoadBatchStore for PostgresTransferStore {
 }
 
 impl PostgresTransferStore {
-    fn refresh_batch_summary(&self) -> FsResult<bool> {
+    fn refresh_batch_summary(&self) -> FsResult<(bool, bool)> {
         self.transaction(|tx| {
             let Some(row) = tx.query_opt(sql::NEXT_SUMMARY, &[]).map_err(postgres_err)? else {
-                return Ok(false);
+                return Ok((false, false));
             };
             let mut job = job_metadata(&row)?;
             let previous_summary = job.summary.clone();
@@ -632,7 +704,7 @@ impl PostgresTransferStore {
                         &[&job.job_id, &(ids.len() == CANCEL_CHUNK as usize)],
                     )
                     .map_err(postgres_err)?;
-                    return Ok(!ids.is_empty());
+                    return Ok((!ids.is_empty(), false));
                 }
                 tx.execute(sql::FREEZE_CANCELED_TASKS, &[&job.job_id])
                     .map_err(postgres_err)?;
@@ -676,7 +748,7 @@ impl PostgresTransferStore {
                 job.summary.update_time = job.updated_at;
                 update_job(tx, &job)?;
             }
-            Ok(changed)
+            Ok((changed, job.state.is_terminal()))
         })
     }
 

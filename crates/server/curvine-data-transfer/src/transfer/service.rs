@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::metrics::BatchOp;
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc};
 
@@ -65,6 +66,11 @@ type TransferWatchPage = (
     Option<String>,
     bool,
 );
+
+struct PreparedHints {
+    results: Vec<curvine_proto::LoadHintResult>,
+    submission: Option<(SubmitTransferRequest, MountInfo)>,
+}
 
 pub struct TransferService<S> {
     store: Arc<S>,
@@ -187,7 +193,26 @@ where
         &self,
         req: curvine_proto::SubmitLoadHintsRequest,
     ) -> FsResult<curvine_proto::SubmitLoadHintsResponse> {
-        use curvine_proto::{LoadHintResult, SubmitLoadHintsResponse};
+        let PreparedHints {
+            mut results,
+            submission,
+        } = BatchOp::Hints.timed("prepare", || self.prepare_load_hints(req))?;
+        if let Some((request, mount)) = submission {
+            // Only acknowledge after the store has committed the pages, including on replay.
+            let job = self.submit_transfer_inner(request, false, Some(&mount))?;
+            self.record_submit_accepted(&job);
+            for item in &mut results {
+                item.accepted = item.error.is_none();
+            }
+        }
+        Ok(curvine_proto::SubmitLoadHintsResponse { results })
+    }
+
+    fn prepare_load_hints(
+        &self,
+        req: curvine_proto::SubmitLoadHintsRequest,
+    ) -> FsResult<PreparedHints> {
+        use curvine_proto::LoadHintResult;
         let Some((_, limit)) = self.batch_load else {
             return Err(FsError::unsupported("batch Load hints"));
         };
@@ -248,7 +273,7 @@ where
                 retryable: None,
             });
         }
-        if !files.is_empty() {
+        let submission = if !files.is_empty() {
             // Retain the narrowest containing directory for target conflict
             // checks, also when a legacy submitter shares this mount.
             let first = Path::from_str(&files[0])?;
@@ -273,7 +298,7 @@ where
                 files,
                 ..Default::default()
             };
-            let admitted = self.submit_transfer_inner(
+            Some((
                 SubmitTransferRequest {
                     kind: command.kind as i32,
                     source_path: command.source_path.clone(),
@@ -284,18 +309,15 @@ where
                     command: encode_transfer_command(&command)?,
                     protocol_version: Some(TRANSFER_FILES_PROTOCOL_VERSION),
                 },
-                false,
-                Some(&mount),
-            );
-            // A lost response can replay the same request. Only report success
-            // once the store has acknowledged the page transaction.
-            let job = admitted?;
-            self.record_submit_accepted(&job);
-            for item in &mut results {
-                item.accepted = item.error.is_none();
-            }
-        }
-        Ok(SubmitLoadHintsResponse { results })
+                mount,
+            ))
+        } else {
+            None
+        };
+        Ok(PreparedHints {
+            results,
+            submission,
+        })
     }
 
     fn submit_transfer_inner(

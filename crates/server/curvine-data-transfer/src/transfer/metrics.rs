@@ -19,7 +19,7 @@ use once_cell::sync::OnceCell;
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static TRANSFER_METRICS: OnceCell<TransferMetrics> = OnceCell::new();
 
@@ -35,7 +35,62 @@ const STORE_LATENCY_BUCKETS_US: &[f64] = &[
     1_000_000.0,
 ];
 
+/// Batch phases stay separate from ordinary scheduler gate observations.
+#[derive(Clone, Copy)]
+pub(super) enum BatchOp {
+    Hints,
+    #[cfg(feature = "transfer-store-postgres")]
+    Submit,
+    #[cfg(feature = "transfer-store-postgres")]
+    Advance,
+}
+
+impl BatchOp {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hints => "hints",
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Submit => "submit",
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Advance => "advance",
+        }
+    }
+
+    pub(super) fn observe(self, phase: &'static str, result: &'static str, elapsed: Duration) {
+        if let Ok(m) = TransferMetrics::get() {
+            m.batch_duration_us
+                .with_label_values(&[self.label(), phase, result])
+                .observe(elapsed.as_secs_f64() * 1e6);
+        }
+    }
+
+    pub(super) fn timed<T>(
+        self,
+        phase: &'static str,
+        run: impl FnOnce() -> FsResult<T>,
+    ) -> FsResult<T> {
+        let start = Instant::now();
+        let result = run();
+        self.observe(
+            phase,
+            if result.is_ok() { "ok" } else { "error" },
+            start.elapsed(),
+        );
+        result
+    }
+
+    pub(super) fn items(self, kind: &'static str, count: usize) {
+        if let Ok(m) = TransferMetrics::get() {
+            m.batch_items
+                .with_label_values(&[self.label(), kind])
+                .observe(count as f64);
+        }
+    }
+}
+
 pub struct TransferMetrics {
+    batch_duration_us: HistogramVec,
+    batch_items: HistogramVec,
     submit_total: CounterVec,
     report_total: CounterVec,
     report_queue_len: Gauge,
@@ -75,6 +130,21 @@ impl TransferMetrics {
 
     fn new() -> FsResult<Self> {
         let metrics = Self {
+            batch_duration_us: m::new_histogram_vec_with_buckets(
+                "transfer_batch_duration_us",
+                "Batch Load phase latency in microseconds. Nested phases overlap.",
+                &["operation", "phase", "result"],
+                &[100., 500., 1_000., 5_000., 10_000., 25_000., 50_000., 100_000., 500_000.,
+                  1_000_000., 2_000_000., 5_000_000., 10_000_000., 30_000_000.],
+            )
+            .map_err(|err| FsError::common(err.to_string()))?,
+            batch_items: m::new_histogram_vec_with_buckets(
+                "transfer_batch_items",
+                "Batch Load items per request, query or maintenance tick",
+                &["operation", "kind"],
+                &[0., 1., 2., 4., 8., 16., 32., 64., 128., 256., 1024.],
+            )
+            .map_err(|err| FsError::common(err.to_string()))?,
             submit_total: m::new_counter_vec(
                 "transfer_submit_total",
                 "Transfer submit requests by kind and result",

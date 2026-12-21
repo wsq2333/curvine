@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::metrics::BatchOp;
 use super::pg_compat::CancelHandle;
 use super::postgres_store::repeat_store_error;
 use super::SchedulingPriority;
@@ -147,12 +148,13 @@ impl AsyncPostgresWorker {
         &self,
         f: impl FnOnce(&PostgresTransferStore) -> FsResult<T> + Send + 'static,
     ) -> FsResult<T> {
-        self.call_with_timeout(CALL_TIMEOUT, f)
+        self.call_with_timeout(CALL_TIMEOUT, None, f)
     }
 
     fn call_with_timeout<T: Send + 'static>(
         &self,
         timeout_duration: Duration,
+        batch: Option<BatchOp>,
         f: impl FnOnce(&PostgresTransferStore) -> FsResult<T> + Send + 'static,
     ) -> FsResult<T> {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -161,9 +163,16 @@ impl AsyncPostgresWorker {
                 "Transfer metadata store is unavailable; PostgreSQL worker stopped",
             )
         };
+        let started = Instant::now();
+        let observe_call = |outcome| {
+            if let Some(op) = batch {
+                op.observe("call", outcome, started.elapsed());
+            }
+        };
         let job = Job {
-            deadline: Instant::now() + timeout_duration,
+            deadline: started + timeout_duration,
             run: Box::new(move |store| {
+                let worker_start = batch.map(|_| Instant::now());
                 let result = catch_unwind(AssertUnwindSafe(|| f(store)));
                 let result = match result {
                     Ok(result) => result,
@@ -171,19 +180,45 @@ impl AsyncPostgresWorker {
                         "Transfer metadata store is unavailable; PostgreSQL worker panicked",
                     )),
                 };
+                let success = result.is_ok();
+                let finished = worker_start.map(|_| Instant::now());
                 let _ = tx.send(result);
+                // A timed-out caller can still have a successful transaction.
+                if let (Some(op), Some(begin), Some(end)) = (batch, worker_start, finished) {
+                    op.observe("queue", "started", begin.duration_since(started));
+                    op.observe(
+                        "worker",
+                        if success { "ok" } else { "error" },
+                        end.duration_since(begin),
+                    );
+                }
             }),
         };
-        match self.tx.as_ref().ok_or_else(unavailable)?.try_send(job) {
+        let Some(sender) = self.tx.as_ref() else {
+            observe_call("stopped");
+            return Err(unavailable());
+        };
+        match sender.try_send(job) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
+                observe_call("full");
                 return Err(FsError::transfer_store_unavailable(
                     "Transfer metadata store is unavailable; PostgreSQL worker queue is full",
-                ))
+                ));
             }
-            Err(TrySendError::Disconnected(_)) => return Err(unavailable()),
+            Err(TrySendError::Disconnected(_)) => {
+                observe_call("stopped");
+                return Err(unavailable());
+            }
         }
-        rx.recv_timeout(timeout_duration).map_err(|_| {
+        let reply = rx.recv_timeout(timeout_duration);
+        observe_call(match &reply {
+            Ok(Ok(_)) => "ok",
+            Ok(Err(_)) => "error",
+            Err(mpsc::RecvTimeoutError::Timeout) => "timeout",
+            Err(mpsc::RecvTimeoutError::Disconnected) => "dropped",
+        });
+        reply.map_err(|_| {
             FsError::transfer_store_unavailable(
                 "Transfer metadata store is unavailable; PostgreSQL worker queue wait timed out",
             )
@@ -240,10 +275,14 @@ impl super::LoadBatchStore for AsyncPostgresWorker {
         size: usize,
         cold: bool,
     ) -> FsResult<TransferJobRecord> {
-        self.call(move |s| s.admit(job, files, size, cold))
+        self.call_with_timeout(CALL_TIMEOUT, Some(BatchOp::Submit), move |s| {
+            s.admit(job, files, size, cold)
+        })
     }
     fn advance(&self, max_jobs: u64) -> FsResult<bool> {
-        self.call(move |s| s.advance(max_jobs))
+        self.call_with_timeout(CALL_TIMEOUT, Some(BatchOp::Advance), move |s| {
+            s.advance(max_jobs)
+        })
     }
     fn batch_metadata(&self, job_id: &str) -> FsResult<TransferJobRecord> {
         let job_id = job_id.to_owned();
@@ -718,6 +757,28 @@ mod tests {
             "unexpected error: {err}"
         );
         drop(rx);
+    }
+
+    #[test]
+    fn batch_call_distinguishes_timeout_full_and_stopped_worker() {
+        let (tx, rx) = mpsc::sync_channel::<Job>(1);
+        let worker = AsyncPostgresWorker {
+            tx: Some(tx),
+            joins: Vec::new(),
+            cancels: Arc::new(Mutex::new(vec![])),
+        };
+        let call = || worker.call_with_timeout(Duration::ZERO, Some(BatchOp::Submit), |_| Ok(()));
+        // Keep the receiver alive without servicing the first call.
+        assert!(call().unwrap_err().to_string().contains("timed out"));
+        assert!(call().unwrap_err().to_string().contains("queue is full"));
+        drop(rx);
+        assert!(call().unwrap_err().to_string().contains("stopped"));
+        let text = curvine_metrics::Metrics::text_output().unwrap();
+        for outcome in ["timeout", "full", "stopped"] {
+            assert!(text.contains(&format!(
+                "transfer_batch_duration_us_count{{operation=\"submit\",phase=\"call\",result=\"{outcome}\"}} 1\n"
+            )));
+        }
     }
 
     #[test]
