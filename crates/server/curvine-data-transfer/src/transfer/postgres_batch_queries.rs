@@ -21,6 +21,15 @@ and (j.target_path=$1 or (j.target_path >= $2 and j.target_path < $3) or j.targe
 and (j.target_path=$1 and r.domain collate \"C\"=$5
      and (r.template::json->>'source_path') collate \"C\"=$6) is not true";
 
+// Only the source extraction differs from CONFLICTS. Preserve the JSONB
+// return value and never filter out an unknown or ordinary mapping.
+pub(super) const CACHED_CONFLICTS: &str = r#"
+select j.job_id, j.target_path, coalesce(r.source_root,r.template::jsonb->>'source_path'), r.domain from transfer_jobs j
+left join transfer_load_runs r using(job_id) where j.state in (1,2,3,4,5)
+and (j.target_path=$1 or (j.target_path >= $2 and j.target_path < $3) or j.target_path=any($4))
+and (j.target_path=$1 and r.domain collate "C"=$5
+     and coalesce(r.source_root,r.template::json->>'source_path') collate "C"=$6) is not true"#;
+
 pub(super) const INSERT_PAGES: &str = "
 insert into transfer_load_pages(job_id, files, priority_at)
 select $1, p::jsonb, now()-case when $3 then interval '1 second' else interval '0' end from unnest($2::text[]) as p";
@@ -280,3 +289,27 @@ pub(super) const DEFER_PAGE: &str =
 pub(super) const RECHECK_CANCEL: &str = "
 update transfer_load_runs set next_check=case when $2 then now() else now()+interval '500 milliseconds' end
 where job_id=$1";
+
+// Reject a stale, disabled or look-alike trigger. Verify the function body
+// too: a matching name does not prove that the cache is being maintained.
+pub(super) const ROOT_INSTALLED: &str = r#"
+select exists(
+    select 1 from pg_attribute a
+    join pg_attribute t on t.attrelid=a.attrelid and t.attname='template' and not t.attisdropped
+    join pg_trigger g on g.tgrelid=a.attrelid and g.tgname='transfer_load_source_root'
+    join pg_proc p on p.oid=g.tgfoid
+    join pg_class c on c.oid=a.attrelid
+    join pg_language l on l.oid=p.prolang
+    where a.attrelid='transfer_load_runs'::regclass and a.attname='source_root' and not a.attisdropped
+    and a.atttypid='text'::regtype and a.attcollation='"C"'::regcollation
+    and not a.attnotnull and not a.atthasdef and a.attgenerated=''
+    and g.tgenabled in ('O','A') and g.tgtype=23 and g.tgqual is null and g.tgnargs=0
+    and g.tgattr[0]=t.attnum and g.tgattr[1]=a.attnum and array_length(g.tgattr,1)=2
+    and p.proname='transfer_load_set_source_root' and p.pronamespace=c.relnamespace
+    and l.lanname='plpgsql' and p.prosrc=$1
+)"#;
+
+pub(super) const STALE_ROOT: &str = r#"
+select 1 from transfer_load_runs r join transfer_jobs j using(job_id)
+where j.state in (1,2,3,4,5) and r.source_root is not null
+and r.source_root is distinct from (r.template::json->>'source_path') collate "C" limit 1"#;

@@ -29,6 +29,8 @@ use std::sync::Arc;
 mod batch_order;
 #[path = "common/batch_queue.rs"]
 mod batch_queue;
+#[path = "common/batch_source_root.rs"]
+mod batch_source_root;
 #[path = "common/pg_schema.rs"]
 mod pg_schema;
 use pg_schema::{admin_client, test_store_url};

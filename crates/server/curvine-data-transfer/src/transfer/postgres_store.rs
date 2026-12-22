@@ -70,6 +70,7 @@ pub struct PostgresTransferStore {
 #[derive(Default)]
 pub(super) struct BatchOptions {
     ordered: std::sync::atomic::AtomicBool,
+    source_root: std::sync::atomic::AtomicBool,
 }
 
 impl PostgresTransferStore {

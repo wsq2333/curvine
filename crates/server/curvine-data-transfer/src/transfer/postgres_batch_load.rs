@@ -204,9 +204,55 @@ fn optional_feature(
     Ok(enabled)
 }
 
+const ROOT_SCHEMA: &str = include_str!("postgres_batch_source_root.sql");
+
+fn enable_source_root(tx: &mut Transaction<'_>) -> FsResult<bool> {
+    let previous: String = tx
+        .query_one("show lock_timeout", &[])
+        .map_err(postgres_err)?
+        .get(0);
+    tx.batch_execute("set local lock_timeout='250ms'")
+        .map_err(postgres_err)?;
+    let existing: bool = tx
+        .query_one(
+            "select exists(select 1 from pg_attribute
+             where attrelid='transfer_load_runs'::regclass
+               and attname='source_root' and not attisdropped)",
+            &[],
+        )
+        .map_err(postgres_err)?
+        .get(0);
+    if !existing {
+        tx.batch_execute(ROOT_SCHEMA).map_err(postgres_err)?;
+    }
+    let body = ROOT_SCHEMA
+        .split("$root$")
+        .nth(1)
+        .expect("source trigger body");
+    let valid: bool = tx
+        .query_one(sql::ROOT_INSTALLED, &[&body])
+        .map_err(postgres_err)?
+        .get(0);
+    if !valid
+        || (existing
+            && tx
+                .query_opt(sql::STALE_ROOT, &[])
+                .map_err(postgres_err)?
+                .is_some())
+    {
+        return Err(FsError::common(
+            "incompatible Batch Load source_root column, trigger or values",
+        ));
+    }
+    tx.query_one("select set_config('lock_timeout',$1,true)", &[&previous])
+        .map_err(postgres_err)?;
+    Ok(true)
+}
+
 impl LoadBatchStore for PostgresTransferStore {
     fn configure(&self, enable: bool) -> FsResult<bool> {
         let mut ordered = false;
+        let mut source_root = false;
         let active = self.transaction(|tx| {
             if !enable && !batch_schema_installed(tx)? {
                 return Ok(false);
@@ -261,9 +307,14 @@ impl LoadBatchStore for PostgresTransferStore {
                     }
                     Ok(!legacy)
                 })?;
+                // Run any ACCESS EXCLUSIVE DDL last, after the ownership scan.
+                source_root = optional_feature(tx, "cached source root", enable_source_root)?;
             }
             Ok(active)
         })?;
+        self.batch
+            .source_root
+            .store(source_root, std::sync::atomic::Ordering::Release);
         self.batch
             .ordered
             .store(ordered, std::sync::atomic::Ordering::Release);
@@ -320,8 +371,17 @@ impl LoadBatchStore for PostgresTransferStore {
             let (lo, hi) = child_path_bounds(&job.target_path);
             let ancestors: Vec<String> = ancestor_paths(&job.target_path);
             let rows = times.measure("conflicts", || {
+                let query = if self
+                    .batch
+                    .source_root
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    sql::CACHED_CONFLICTS
+                } else {
+                    sql::CONFLICTS
+                };
                 tx.query(
-                    sql::CONFLICTS,
+                    query,
                     &[
                         &job.target_path,
                         &lo,
