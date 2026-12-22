@@ -116,7 +116,10 @@ installation and validation while retaining existing objects for other pools.
 Draining still supports ordered admission. Existing rows are read from the
 template until they leave the queue. No bulk rewrite is required.
 
-The optional migration waits up to 250 ms per lock. If privileges or locks
+Optional index and source cache checks wait up to 250 ms per lock and
+allow 2 seconds per SQL statement. Shorter database limits still apply.
+These transaction-local limits do not bound the full startup sequence
+or change ordinary scheduler timeouts. If privileges or locks
 prevent installation, or the column, trigger or populated active roots fail
 validation, the pool logs a warning and uses template parsing. Check the
 schema and repair stale values with the correct trigger enabled before

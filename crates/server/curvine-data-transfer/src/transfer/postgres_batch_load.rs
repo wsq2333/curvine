@@ -181,8 +181,34 @@ fn batch_schema_installed(tx: &mut Transaction<'_>) -> FsResult<bool> {
         .get(0))
 }
 
-// Optional SQL must not abort a mandatory schema upgrade. Roll back just
-// the optional work on errors, including lock timeouts and denied DDL.
+// Both GUCs are expressed in milliseconds in pg_settings. SHOW may instead
+// format them as seconds or minutes. Zero means no limit.
+fn timeouts(conn: &impl GenericClient) -> FsResult<[i64; 2]> {
+    let row = conn
+        .query_one(
+            "select
+        (select setting::bigint from pg_settings where name='lock_timeout'),
+        (select setting::bigint from pg_settings where name='statement_timeout')",
+            &[],
+        )
+        .map_err(postgres_err)?;
+    Ok([
+        row.try_get(0).map_err(postgres_err)?,
+        row.try_get(1).map_err(postgres_err)?,
+    ])
+}
+
+fn set_timeouts(tx: &Transaction<'_>, [lock, statement]: [i64; 2]) -> FsResult<()> {
+    tx.query_one(
+        "select set_config('lock_timeout',$1,true),set_config('statement_timeout',$2,true)",
+        &[&lock.to_string(), &statement.to_string()],
+    )
+    .map_err(postgres_err)?;
+    Ok(())
+}
+
+// Keep each optional check inside its own savepoint. A rollback restores
+// SET LOCAL as well as undoing partial DDL. Never relax a shorter DBA limit.
 fn optional_feature(
     tx: &mut Transaction<'_>,
     name: &str,
@@ -190,8 +216,17 @@ fn optional_feature(
 ) -> FsResult<bool> {
     tx.batch_execute("savepoint batch_option")
         .map_err(postgres_err)?;
-    let enabled = match check(tx) {
+    let limited = |value: i64, cap: i64| if value == 0 { cap } else { value.min(cap) };
+    let result = timeouts(tx).and_then(|previous| {
+        let [lock, statement] = previous;
+        set_timeouts(tx, [limited(lock, 250), limited(statement, 2000)])?;
+        let enabled = check(tx)?;
+        set_timeouts(tx, previous)?;
+        Ok(enabled)
+    });
+    let enabled = match result {
         Ok(value) => value,
+        Err(err) if is_store_unavailable_error(&err) => return Err(err),
         Err(err) => {
             tx.batch_execute("rollback to savepoint batch_option")
                 .map_err(postgres_err)?;
@@ -207,12 +242,6 @@ fn optional_feature(
 const ROOT_SCHEMA: &str = include_str!("postgres_batch_source_root.sql");
 
 fn enable_source_root(tx: &mut Transaction<'_>) -> FsResult<bool> {
-    let previous: String = tx
-        .query_one("show lock_timeout", &[])
-        .map_err(postgres_err)?
-        .get(0);
-    tx.batch_execute("set local lock_timeout='250ms'")
-        .map_err(postgres_err)?;
     let existing: bool = tx
         .query_one(
             "select exists(select 1 from pg_attribute
@@ -244,8 +273,6 @@ fn enable_source_root(tx: &mut Transaction<'_>) -> FsResult<bool> {
             "incompatible Batch Load source_root column, trigger or values",
         ));
     }
-    tx.query_one("select set_config('lock_timeout',$1,true)", &[&previous])
-        .map_err(postgres_err)?;
     Ok(true)
 }
 
@@ -945,5 +972,59 @@ impl PostgresTransferStore {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn optional_check_limits_are_local_and_respect_tighter_settings() {
+        let Ok(url) = std::env::var("CURVINE_TRANSFER_POSTGRES_URL") else {
+            return;
+        };
+        let (config, cert) = postgres_config(&url).unwrap();
+        let client = pg::Client::connect(
+            config,
+            MakeTlsConnector::new(postgres_tls_connector(cert).unwrap()),
+        )
+        .unwrap();
+        let mut tx = client.transaction().unwrap();
+        let original = timeouts(&tx).unwrap();
+        tx.batch_execute("set local lock_timeout='5s'; set local statement_timeout=0")
+            .unwrap();
+        let first = optional_feature(&mut tx, "bounded", |tx| {
+            assert_eq!(timeouts(tx)?, [250, 2000]);
+            Ok(true)
+        })
+        .unwrap();
+        assert!(first);
+        assert_eq!(timeouts(&tx).unwrap(), [5000, 0]);
+
+        tx.batch_execute("set local statement_timeout='150ms'")
+            .unwrap();
+        let mut timed_out = false;
+        let slow = optional_feature(&mut tx, "slow", |tx| {
+            assert_eq!(timeouts(tx)?, [250, 150]);
+            let err = tx.query_one("select pg_sleep(1)", &[]).unwrap_err();
+            timed_out = err.code() == Some(&SqlState::QUERY_CANCELED);
+            Err(postgres_err(err))
+        })
+        .unwrap();
+        assert!(timed_out && !slow);
+        assert_eq!(timeouts(&tx).unwrap(), [5000, 150]);
+        tx.batch_execute("set local lock_timeout='40ms'").unwrap();
+        assert!(optional_feature(&mut tx, "shorter limits", |tx| {
+            Ok(timeouts(tx)? == [40, 150])
+        })
+        .unwrap());
+        assert!(optional_feature(&mut tx, "other", |tx| Ok(tx
+            .query_one("select true", &[])
+            .map_err(postgres_err)?
+            .get(0)))
+        .unwrap());
+        tx.commit().unwrap();
+        assert_eq!(timeouts(&client).unwrap(), original);
     }
 }

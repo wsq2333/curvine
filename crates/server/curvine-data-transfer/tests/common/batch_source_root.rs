@@ -27,6 +27,35 @@ fn conflict(store: &PostgresTransferStore, id: &str) {
 }
 
 #[test]
+fn concurrent_initialization_preserves_both_writers() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let url = format!("{url}%20-c%20statement_timeout%3D5000ms");
+    let a = PostgresTransferStore::open(&url).unwrap();
+    let b = PostgresTransferStore::open(&url).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let configure = |store: &PostgresTransferStore, id: &str| {
+        start.wait();
+        assert!(store.configure(true).unwrap());
+        submit(store, id).unwrap();
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| configure(&a, "first"));
+        configure(&b, "second");
+    });
+    let mut db = admin_client(&url).unwrap();
+    let rows: i64 = db
+        .query_one(
+            "select count(*) from transfer_load_runs where source_root='file:///root'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 2);
+}
+
+#[test]
 fn new_and_old_writers_follow_the_template_and_rollback() {
     let Some((url, _schema)) = test_store_url() else {
         return;
