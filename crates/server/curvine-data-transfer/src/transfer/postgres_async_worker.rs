@@ -71,7 +71,9 @@ impl AsyncPostgresWorker {
             (0..WORKER_COUNT).map(|_| None).collect::<Vec<_>>(),
         ));
         let mut joins = Vec::with_capacity(WORKER_COUNT);
+        let batch = Arc::new(Default::default());
         for index in 0..WORKER_COUNT {
+            let batch = Arc::clone(&batch);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<FsResult<()>>(1);
             let url = url.to_owned();
             let rx = Arc::clone(&rx);
@@ -79,13 +81,14 @@ impl AsyncPostgresWorker {
             let join = thread::Builder::new()
                 .name(format!("curvine-pg-worker-{index}"))
                 .spawn(move || {
-                    let mut store = match PostgresTransferStore::open(&url) {
-                        Ok(store) => store,
-                        Err(err) => {
-                            let _ = ready_tx.send(Err(err));
-                            return;
-                        }
-                    };
+                    let mut store =
+                        match PostgresTransferStore::open_in_pool(&url, Arc::clone(&batch)) {
+                            Ok(store) => store,
+                            Err(err) => {
+                                let _ = ready_tx.send(Err(err));
+                                return;
+                            }
+                        };
                     cancels.lock().expect("PostgreSQL cancel registry poisoned")[index] =
                         Some(store.cancel_handle());
                     let _ = ready_tx.send(Ok(()));
@@ -101,7 +104,7 @@ impl AsyncPostgresWorker {
                             continue;
                         }
                         if store.is_closed() {
-                            match PostgresTransferStore::open(&url) {
+                            match PostgresTransferStore::open_in_pool(&url, Arc::clone(&batch)) {
                                 Ok(new_store) => {
                                     log::warn!(
                                         "PostgreSQL worker connection was closed; reconnected"

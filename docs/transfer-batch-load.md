@@ -89,3 +89,20 @@ sum(rate(transfer_batch_duration_us_sum{operation="submit",phase="gate_wait",res
 / sum(rate(transfer_batch_duration_us_count{operation="submit",phase="gate_wait",result="ok"}[5m]))
 / 1000
 ```
+
+### Batch source path cache
+
+On Batch Load startup (including draining), the store tries to add a nullable
+`source_root` column and a trigger to `transfer_load_runs` in one transaction.
+The template is authoritative. New writes, including older clients, derive
+the value on insert or template changes. Existing rows are read from the
+template until they leave the queue. No bulk rewrite is required.
+
+The optional migration waits up to 250 ms per lock. If privileges or locks
+prevent installation, or the column, trigger or populated active roots fail
+validation, the pool logs a warning and uses template parsing. Check the
+schema and repair stale values with the correct trigger enabled before
+restarting all pools. Do not disable triggers, bypass them during imports or
+modify the schema while readers are live. Rolling back the application can
+leave both objects in place. Remove them only after all upgraded readers
+stop, dropping the trigger before its function and the column.
