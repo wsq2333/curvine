@@ -27,6 +27,8 @@ use std::sync::Arc;
 
 #[path = "common/batch_order.rs"]
 mod batch_order;
+#[path = "common/batch_query_paths.rs"]
+mod batch_query_paths;
 #[path = "common/batch_queue.rs"]
 mod batch_queue;
 #[path = "common/batch_reconnect.rs"]
