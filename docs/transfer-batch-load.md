@@ -127,3 +127,18 @@ restarting all pools. Do not disable triggers, bypass them during imports or
 modify the schema while readers are live. Rolling back the application can
 leave both objects in place. Remove them only after all upgraded readers
 stop, dropping the trigger before its function and the column.
+
+### Batch queries after PostgreSQL reconnect
+
+A replacement connection invalidates both query choices for its pool.
+The next Batch submission or eligible admission checks the corresponding
+schema in a read-only transaction before taking the gate. Other requests
+use the compatibility query while that check runs. A failed optional check
+keeps that query until reconfiguration or another reconnect. Reconnect
+does not install Batch objects. Restart with submissions enabled to install
+a missing source cache.
+
+If a cached conflict query encounters a missing column, the transaction
+fails and disables that choice for this generation. Retry with the same
+request ID. No write is replayed automatically. Keep all connections on
+the same writable database and schema, including during failover.

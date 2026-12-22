@@ -15,6 +15,7 @@
 #[path = "postgres_batch_queries.rs"]
 mod sql;
 
+use super::batch_options::Feature;
 use super::*;
 use crate::transfer::metrics::BatchOp;
 use crate::transfer::{BatchFile, BatchProbe, LoadBatchStore, BATCH_FILE_PREFIX, BATCH_RUN_PREFIX};
@@ -239,6 +240,45 @@ fn optional_feature(
     Ok(enabled)
 }
 
+fn valid_order_index(tx: &mut Transaction<'_>, owner: &str) -> FsResult<bool> {
+    if !tx
+        .query_one(sql::ORDER_INDEX, &[])
+        .map_err(postgres_err)?
+        .get::<_, bool>(0)
+    {
+        return Ok(false);
+    }
+    let legacy = tx
+        .query_opt(
+            "select 1 from transfer_jobs j join transfer_load_runs r using(job_id)
+             where j.state=1 and j.owner<>$1 limit 1",
+            &[&owner],
+        )
+        .map_err(postgres_err)?
+        .is_some();
+    if legacy {
+        log::warn!("Batch Load found legacy pending owners, preserving admission order");
+    }
+    Ok(!legacy)
+}
+
+fn valid_source_root(tx: &mut Transaction<'_>, existing: bool) -> FsResult<bool> {
+    let body = ROOT_SCHEMA
+        .split("$root$")
+        .nth(1)
+        .expect("source trigger body");
+    let valid: bool = tx
+        .query_one(sql::ROOT_INSTALLED, &[&body])
+        .map_err(postgres_err)?
+        .get(0);
+    Ok(valid
+        && (!existing
+            || tx
+                .query_opt(sql::STALE_ROOT, &[])
+                .map_err(postgres_err)?
+                .is_none()))
+}
+
 const ROOT_SCHEMA: &str = include_str!("postgres_batch_source_root.sql");
 
 fn enable_source_root(tx: &mut Transaction<'_>) -> FsResult<bool> {
@@ -254,21 +294,7 @@ fn enable_source_root(tx: &mut Transaction<'_>) -> FsResult<bool> {
     if !existing {
         tx.batch_execute(ROOT_SCHEMA).map_err(postgres_err)?;
     }
-    let body = ROOT_SCHEMA
-        .split("$root$")
-        .nth(1)
-        .expect("source trigger body");
-    let valid: bool = tx
-        .query_one(sql::ROOT_INSTALLED, &[&body])
-        .map_err(postgres_err)?
-        .get(0);
-    if !valid
-        || (existing
-            && tx
-                .query_opt(sql::STALE_ROOT, &[])
-                .map_err(postgres_err)?
-                .is_some())
-    {
+    if !valid_source_root(tx, existing)? {
         return Err(FsError::common(
             "incompatible Batch Load source_root column, trigger or values",
         ));
@@ -276,8 +302,29 @@ fn enable_source_root(tx: &mut Transaction<'_>) -> FsResult<bool> {
     Ok(true)
 }
 
+impl PostgresTransferStore {
+    // Called only on Batch paths, outside the shared admission gate.
+    fn recheck_batch(&self, feature: Feature) -> FsResult<()> {
+        self.batch.recheck(feature, || {
+            self.transaction(|tx| {
+                tx.batch_execute("set transaction read only")
+                    .map_err(postgres_err)?;
+                match feature {
+                    Feature::Ordered => optional_feature(tx, "ordered admission", |tx| {
+                        valid_order_index(tx, BATCH_OWNER)
+                    }),
+                    Feature::SourceRoot => {
+                        optional_feature(tx, "cached source root", |tx| valid_source_root(tx, true))
+                    }
+                }
+            })
+        })
+    }
+}
+
 impl LoadBatchStore for PostgresTransferStore {
     fn configure(&self, enable: bool) -> FsResult<bool> {
+        let generation = self.batch.configuring();
         let mut ordered = false;
         let mut source_root = false;
         let active = self.transaction(|tx| {
@@ -312,27 +359,7 @@ impl LoadBatchStore for PostgresTransferStore {
                     .is_some();
             if active {
                 ordered = optional_feature(tx, "ordered admission", |tx| {
-                    if !tx
-                        .query_one(sql::ORDER_INDEX, &[])
-                        .map_err(postgres_err)?
-                        .get::<_, bool>(0)
-                    {
-                        return Ok(false);
-                    }
-                    let legacy = tx
-                        .query_opt(
-                            "select 1 from transfer_jobs j join transfer_load_runs r using(job_id)
-                        where j.state=1 and j.owner<>$1 limit 1",
-                            &[&BATCH_OWNER],
-                        )
-                        .map_err(postgres_err)?
-                        .is_some();
-                    if legacy {
-                        log::warn!(
-                            "Batch Load found legacy pending owners, preserving admission order"
-                        );
-                    }
-                    Ok(!legacy)
+                    valid_order_index(tx, BATCH_OWNER)
                 })?;
             }
             // Retained runs need admission and cleanup, but only new submissions
@@ -342,12 +369,11 @@ impl LoadBatchStore for PostgresTransferStore {
             }
             Ok(active)
         })?;
-        self.batch
-            .source_root
-            .store(source_root, std::sync::atomic::Ordering::Release);
-        self.batch
-            .ordered
-            .store(ordered, std::sync::atomic::Ordering::Release);
+        self.batch.configured(
+            generation,
+            active.then_some(ordered),
+            enable.then_some(source_root),
+        );
         Ok(active)
     }
 
@@ -386,6 +412,7 @@ impl LoadBatchStore for PostgresTransferStore {
         // Store bounded input pages atomically with admission. Planning can
         // then advance any page independently without rescanning the manifest.
         let pages = encode_pages(&files, size)?;
+        self.recheck_batch(Feature::SourceRoot)?;
         self.batch_transaction(BatchOp::Submit, |tx, times| {
             if let Some(existing) = times.measure("idempotency", || {
                 select_job_by_request(tx, &job.submitter, &job.client_request_id)
@@ -401,11 +428,8 @@ impl LoadBatchStore for PostgresTransferStore {
             let (lo, hi) = child_path_bounds(&job.target_path);
             let ancestors: Vec<String> = ancestor_paths(&job.target_path);
             let rows = times.measure("conflicts", || {
-                let query = if self
-                    .batch
-                    .source_root
-                    .load(std::sync::atomic::Ordering::Acquire)
-                {
+                let cached = self.batch.enabled(Feature::SourceRoot);
+                let query = if cached.is_some() {
                     sql::CACHED_CONFLICTS
                 } else {
                     sql::CONFLICTS
@@ -421,7 +445,14 @@ impl LoadBatchStore for PostgresTransferStore {
                         &job.source_path,
                     ],
                 )
-                .map_err(postgres_err)
+                .map_err(|err| {
+                    if err.code() == Some(&SqlState::UNDEFINED_COLUMN) {
+                        if let Some(generation) = cached {
+                            self.batch.disable_root(generation);
+                        }
+                    }
+                    postgres_err(err)
+                })
             })?;
             times.conflict_rows = Some(rows.len());
             for row in rows {
@@ -458,13 +489,10 @@ impl LoadBatchStore for PostgresTransferStore {
             .get(0);
         let mut progressed = false;
         if can_admit {
+            self.recheck_batch(Feature::Ordered)?;
             progressed = self.batch_transaction(BatchOp::Advance, |tx, times| {
                 let selected = times.measure("select", || {
-                    let query = if self
-                        .batch
-                        .ordered
-                        .load(std::sync::atomic::Ordering::Acquire)
-                    {
+                    let query = if self.batch.enabled(Feature::Ordered).is_some() {
                         sql::ADMIT_ORDERED
                     } else {
                         sql::ADMIT_PENDING

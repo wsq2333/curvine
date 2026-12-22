@@ -104,11 +104,15 @@ impl AsyncPostgresWorker {
                             continue;
                         }
                         if store.is_closed() {
+                            batch.invalidate();
                             match PostgresTransferStore::open_in_pool(&url, Arc::clone(&batch)) {
                                 Ok(new_store) => {
                                     log::warn!(
                                         "PostgreSQL worker connection was closed; reconnected"
                                     );
+                                    // Discard probes completed while reconnecting.
+                                    // Ordinary calls never run Batch schema checks.
+                                    batch.invalidate();
                                     store = new_store;
                                     cancels.lock().expect("PostgreSQL cancel registry poisoned")
                                         [index] = Some(store.cancel_handle());

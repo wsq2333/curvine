@@ -65,13 +65,9 @@ pub struct PostgresTransferStore {
     batch: std::sync::Arc<BatchOptions>,
 }
 
-// One pool serves one store URL. A single worker runs configure on behalf of
-// the entire pool. Never carry its schema decisions into a different pool.
-#[derive(Default)]
-pub(super) struct BatchOptions {
-    ordered: std::sync::atomic::AtomicBool,
-    source_root: std::sync::atomic::AtomicBool,
-}
+#[path = "postgres_batch_options.rs"]
+mod batch_options;
+use batch_options::BatchOptions;
 
 impl PostgresTransferStore {
     /// Reports that `update_task_reports` applies in one transaction per job.
