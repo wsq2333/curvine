@@ -69,9 +69,11 @@ Transfer instance. Operations and phases have fixed labels.
 
 The usual results are `ok` and `error`. The transaction and gate-held phases
 distinguish a committed `replay` from a new submission and an `empty`
-admission from a successful claim. Empty means no candidate after a positive
-pending check. Another scheduler may have won the race, or capacity may be
-full. The caller also distinguishes `full`, `stopped`, `timeout` and a
+admission from a successful claim. Maintenance skips the gated transaction
+when no batch is pending or all shared slots appear busy. These skips do
+not count as empty admissions. An empty transaction means that the gated
+recheck found no eligible candidate or no remaining capacity.
+The caller also distinguishes `full`, `stopped`, `timeout` and a
 `dropped` reply channel. Only started closures report queue time
 (`result="started"`). A caller timeout can coexist with a successful commit.
 

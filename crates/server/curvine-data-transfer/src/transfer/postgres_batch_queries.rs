@@ -219,8 +219,13 @@ pub(super) const HAS_RETAINED_RUNS: &str =
 pub(super) const INSERT_RUN: &str =
     "insert into transfer_load_runs(job_id,domain,template) values($1,$2,$3)";
 
-pub(super) const HAS_PENDING: &str =
-    "select 1 from transfer_load_runs r join transfer_jobs j using(job_id) where j.state=1 limit 1";
+// Keep the idle path cheap and count ordinary and batch jobs together.
+// ADMIT_PENDING repeats the capacity check after acquiring the shared gate.
+pub(super) const CAN_ADMIT_PENDING: &str = "
+select case when exists (
+  select 1 from transfer_load_runs r join transfer_jobs j using(job_id) where j.state=1
+) then (select count(*) from transfer_jobs where state in (2,3,4,5)) < $1
+else false end";
 
 pub(super) const INSERT_BATCH: &str = "insert into transfer_load_batches(template,ready_at) values($1,$2::text::timestamptz) returning id";
 

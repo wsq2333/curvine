@@ -1038,6 +1038,76 @@ fn batch_manifest(id: &str, names: &[&str]) -> (TransferJobRecord, Vec<(String, 
 }
 
 #[test]
+fn postgres_full_batch_skips_gate_but_releases_capacity() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let url = format!("{url}%20-c%20lock_timeout%3D500ms");
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let mut db = admin_client(&url).unwrap();
+    db.batch_execute("update transfer_load_maintenance set summary_delay_ms=0")
+        .unwrap();
+
+    // The first slot belongs to an ordinary transfer.
+    store
+        .create_or_get_by_request_id_checked(transfer_job("ordinary", "/other"))
+        .unwrap();
+    store
+        .acquire_runnable_transfer_with_priority(
+            "owner",
+            60_000,
+            10,
+            2,
+            SchedulingPriority::Admission,
+        )
+        .unwrap()
+        .unwrap();
+    let submit = |name| {
+        let (job, files) = batch_manifest(name, &[name]);
+        store.admit(job, files, 1, true).unwrap()
+    };
+    let first = submit("first");
+    assert!(store.advance(2).unwrap());
+    let second = submit("second");
+    assert_eq!(store.count_executing_transfers().unwrap(), 2);
+
+    let mut lock = db.transaction().unwrap();
+    lock.query_one(
+        "select version from transfer_schema_version where id=1 for update",
+        &[],
+    )
+    .unwrap();
+    assert!(!store.advance(2).unwrap());
+    let file = store.claim(60_000, 2, 1).unwrap().pop().unwrap();
+    store.complete_files(vec![(file.job.job_id, 1024)]).unwrap();
+    assert!(store.advance(2).unwrap());
+    assert_eq!(
+        store.get_transfer(&first.job_id).unwrap().unwrap().state,
+        TransferState::Completed
+    );
+    assert_eq!(
+        store.get_transfer(&second.job_id).unwrap().unwrap().state,
+        TransferState::Pending
+    );
+    lock.commit().unwrap();
+    drop(store);
+
+    let restarted = PostgresTransferStore::open(&url).unwrap();
+    restarted.configure(false).unwrap();
+    assert!(restarted.advance(2).unwrap());
+    assert_eq!(
+        restarted
+            .get_transfer(&second.job_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        TransferState::Running
+    );
+    assert_eq!(restarted.count_executing_transfers().unwrap(), 2);
+}
+
+#[test]
 fn postgres_batch_metrics_follow_commit_replay_rollback_and_empty_admission() {
     let Some((url, _schema)) = test_store_url() else {
         return;
@@ -1059,7 +1129,33 @@ fn postgres_batch_metrics_follow_commit_replay_rollback_and_empty_admission() {
         Err(curvine_error::FsError::TransferTargetConflict(_))
     ));
     assert!(!store.advance(0).unwrap());
-    assert!(store.advance(1).unwrap());
+    let (mut next, files) = batch_manifest("next", &["two"]);
+    next.created_at = job.created_at + 1;
+    store.admit(next, files, 1, true).unwrap();
+    // Both sessions see the last slot before either can enter the gate.
+    // The loser must recheck capacity and emit an empty gated transaction.
+    let mut owner = admin_client(&url).unwrap();
+    let mut observer = admin_client(&url).unwrap();
+    let mut gate = owner.transaction().unwrap();
+    gate.batch_execute("set local idle_in_transaction_session_timeout='20s'")
+        .unwrap();
+    let holder: i32 = gate
+        .query_one(
+            "select pg_backend_pid() from transfer_schema_version where id=1 for update",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| store.advance(1));
+        let first = wait_for_blocked_client(&mut observer, holder);
+        let b = scope.spawn(|| store.advance(1));
+        wait_for_blocked_client(&mut observer, first);
+        gate.commit().unwrap();
+        a.join().unwrap().unwrap();
+        b.join().unwrap().unwrap();
+    });
+    assert_eq!(store.count_executing_transfers().unwrap(), 1);
     store.request_cancel(&job.job_id, 1, 1000).unwrap();
     store.advance(1).unwrap();
     assert!(store

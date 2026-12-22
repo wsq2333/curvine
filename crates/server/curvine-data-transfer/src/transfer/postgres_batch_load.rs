@@ -304,18 +304,19 @@ impl LoadBatchStore for PostgresTransferStore {
     }
 
     fn advance(&self, max_jobs: u64) -> FsResult<bool> {
-        // Observe before taking the admission gate. Claim, dispatch and result
-        // reporting never require that global row.
-        let pending = self
+        // A stale negative only defers admission. Page, summary and GC work
+        // must still run, especially when a summary can release the last slot.
+        let limit = db_u64(max_jobs)?;
+        let can_admit: bool = self
             .conn()?
-            .query_opt(sql::HAS_PENDING, &[])
+            .query_one(sql::CAN_ADMIT_PENDING, &[&limit])
             .map_err(postgres_err)?
-            .is_some();
+            .get(0);
         let mut progressed = false;
-        if pending {
+        if can_admit {
             progressed = self.batch_transaction(BatchOp::Advance, |tx, times| {
                 let selected = times.measure("select", || {
-                    tx.query_opt(sql::ADMIT_PENDING, &[&db_u64(max_jobs)?])
+                    tx.query_opt(sql::ADMIT_PENDING, &[&limit])
                         .map_err(postgres_err)
                 })?;
                 if let Some(row) = selected {
