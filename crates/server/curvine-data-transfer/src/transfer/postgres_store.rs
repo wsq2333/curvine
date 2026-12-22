@@ -62,6 +62,14 @@ type PgConnection = pg::Client;
 
 pub struct PostgresTransferStore {
     client: PgConnection,
+    batch: std::sync::Arc<BatchOptions>,
+}
+
+// One pool serves one store URL. A single worker runs configure on behalf of
+// the entire pool. Never carry its schema decisions into a different pool.
+#[derive(Default)]
+pub(super) struct BatchOptions {
+    ordered: std::sync::atomic::AtomicBool,
 }
 
 impl PostgresTransferStore {
@@ -69,6 +77,10 @@ impl PostgresTransferStore {
     pub(super) const REPORT_BATCH_SIZE: usize = 256;
 
     pub fn open(url: &str) -> FsResult<Self> {
+        Self::open_in_pool(url, Default::default())
+    }
+
+    pub(super) fn open_in_pool(url: &str, batch: std::sync::Arc<BatchOptions>) -> FsResult<Self> {
         let (config, root_cert_path) = postgres_config(url)?;
         let tls = postgres_tls_connector(root_cert_path)?;
         let mut client =
@@ -76,7 +88,7 @@ impl PostgresTransferStore {
         check_server_version(&client)?;
         init_schema(&mut client)?;
         ensure_ordering_index(&mut client)?;
-        Ok(Self { client })
+        Ok(Self { client, batch })
     }
 
     fn conn(&self) -> FsResult<PgConnection> {

@@ -30,6 +30,26 @@ select j.record_json from transfer_load_runs r join transfer_jobs j using(job_id
 where j.state=1 and (select count(*) from transfer_jobs where state in (2,3,4,5)) < $1
 order by j.created_at, j.job_id limit 1 for update of j";
 
+// Match only the local table and exact default btree ordering and predicate.
+// A different deparser spelling safely selects the existing join.
+pub(super) const ORDER_INDEX: &str = "
+select exists(select 1 from pg_index i
+ where i.indrelid='transfer_jobs'::regclass
+ and i.indexrelid=to_regclass('transfer_jobs_batch_pending_order_idx')
+ and i.indisvalid and i.indisready and i.indislive and not i.indisunique
+ and i.indnkeyatts=2 and i.indnatts=2
+ and pg_get_indexdef(i.indexrelid) like '% USING btree (created_at, job_id) WHERE %'
+ and pg_get_expr(i.indpred,i.indrelid)=$$((state = 1) AND (owner = 'curvine:batch-load'::text))$$)";
+
+// Keep ordinary jobs in the capacity check and validate membership via the run PK.
+// The owner literal matches the partial index even under a generic plan.
+pub(super) const ADMIT_ORDERED: &str = "
+select j.record_json from transfer_jobs j
+where j.state=1 and j.owner='curvine:batch-load'
+and (select count(*) from transfer_jobs where state in (2,3,4,5)) < $1
+and exists(select 1 from transfer_load_runs r where r.job_id=j.job_id)
+order by j.created_at,j.job_id limit 1 for update of j";
+
 pub(super) const NEXT_PAGE: &str = "
 select p.id, p.job_id, r.template, p.files::text, r.domain, p.priority_at::text, jsonb_array_length(p.files) from transfer_load_pages p
 join transfer_load_runs r using(job_id) join transfer_jobs j using(job_id)

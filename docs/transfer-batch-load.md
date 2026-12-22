@@ -89,3 +89,19 @@ sum(rate(transfer_batch_duration_us_sum{operation="submit",phase="gate_wait",res
 / sum(rate(transfer_batch_duration_us_count{operation="submit",phase="gate_wait",result="ok"}[5m]))
 / 1000
 ```
+
+### Optional ordered admission index
+
+For deep Batch Load queues, run [the index script](../crates/server/curvine-data-transfer/src/transfer/postgres_batch_pending_index.sql)
+using a dedicated psql session with ON_ERROR_STOP, autocommit and the store's
+search path. Schedule the concurrent build for a low I/O window. Inspect
+pg_index.indisvalid and pg_get_indexdef for any existing index of this name
+before retrying. The script never drops an index. Only use writers reserving
+the owner `curvine:batch-load` throughout the rollout.
+
+Restart the pool after the build. Configuration checks the index and pending
+owners once. Missing, invalid or unexpected definitions and legacy owners
+retain the original admission query. Both paths check capacity under the same
+gate, including ordinary jobs. To roll back, use the previous application and
+optionally run `DROP INDEX CONCURRENTLY transfer_jobs_batch_pending_order_idx`
+in a separate maintenance window after verifying its identity.

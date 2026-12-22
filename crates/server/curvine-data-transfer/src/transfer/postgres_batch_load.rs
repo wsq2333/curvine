@@ -181,9 +181,33 @@ fn batch_schema_installed(tx: &mut Transaction<'_>) -> FsResult<bool> {
         .get(0))
 }
 
+// Optional SQL must not abort a mandatory schema upgrade. Roll back just
+// the optional work on errors, including lock timeouts and denied DDL.
+fn optional_feature(
+    tx: &mut Transaction<'_>,
+    name: &str,
+    check: impl FnOnce(&mut Transaction<'_>) -> FsResult<bool>,
+) -> FsResult<bool> {
+    tx.batch_execute("savepoint batch_option")
+        .map_err(postgres_err)?;
+    let enabled = match check(tx) {
+        Ok(value) => value,
+        Err(err) => {
+            tx.batch_execute("rollback to savepoint batch_option")
+                .map_err(postgres_err)?;
+            log::warn!("Batch Load {name} unavailable, using compatibility query: {err}");
+            false
+        }
+    };
+    tx.batch_execute("release savepoint batch_option")
+        .map_err(postgres_err)?;
+    Ok(enabled)
+}
+
 impl LoadBatchStore for PostgresTransferStore {
     fn configure(&self, enable: bool) -> FsResult<bool> {
-        self.transaction(|tx| {
+        let mut ordered = false;
+        let active = self.transaction(|tx| {
             if !enable && !batch_schema_installed(tx)? {
                 return Ok(false);
             }
@@ -208,12 +232,42 @@ impl LoadBatchStore for PostgresTransferStore {
                 tx.batch_execute(include_str!("postgres_batch_summary_delay.sql"))
                     .map_err(postgres_err)?;
             }
-            Ok(enable
+            let active = enable
                 || tx
                     .query_opt(sql::HAS_RETAINED_RUNS, &[])
                     .map_err(postgres_err)?
-                    .is_some())
-        })
+                    .is_some();
+            if active {
+                ordered = optional_feature(tx, "ordered admission", |tx| {
+                    if !tx
+                        .query_one(sql::ORDER_INDEX, &[])
+                        .map_err(postgres_err)?
+                        .get::<_, bool>(0)
+                    {
+                        return Ok(false);
+                    }
+                    let legacy = tx
+                        .query_opt(
+                            "select 1 from transfer_jobs j join transfer_load_runs r using(job_id)
+                        where j.state=1 and j.owner<>$1 limit 1",
+                            &[&BATCH_OWNER],
+                        )
+                        .map_err(postgres_err)?
+                        .is_some();
+                    if legacy {
+                        log::warn!(
+                            "Batch Load found legacy pending owners, preserving admission order"
+                        );
+                    }
+                    Ok(!legacy)
+                })?;
+            }
+            Ok(active)
+        })?;
+        self.batch
+            .ordered
+            .store(ordered, std::sync::atomic::Ordering::Release);
+        Ok(active)
     }
 
     fn admit(
@@ -316,8 +370,16 @@ impl LoadBatchStore for PostgresTransferStore {
         if can_admit {
             progressed = self.batch_transaction(BatchOp::Advance, |tx, times| {
                 let selected = times.measure("select", || {
-                    tx.query_opt(sql::ADMIT_PENDING, &[&limit])
-                        .map_err(postgres_err)
+                    let query = if self
+                        .batch
+                        .ordered
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        sql::ADMIT_ORDERED
+                    } else {
+                        sql::ADMIT_PENDING
+                    };
+                    tx.query_opt(query, &[&limit]).map_err(postgres_err)
                 })?;
                 if let Some(row) = selected {
                     let mut job = job_metadata(&row)?;

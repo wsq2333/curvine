@@ -25,6 +25,8 @@ use postgres::{Client, Config};
 use std::str::FromStr;
 use std::sync::Arc;
 
+#[path = "common/batch_order.rs"]
+mod batch_order;
 #[path = "common/batch_queue.rs"]
 mod batch_queue;
 #[path = "common/pg_schema.rs"]
