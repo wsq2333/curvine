@@ -1104,6 +1104,102 @@ fn postgres_batch_metrics_follow_commit_replay_rollback_and_empty_admission() {
 }
 
 #[test]
+fn postgres_batch_conflicts_keep_unknown_and_nonidentical_mappings() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let submit = |id: &str, src: &str, dst: &str| {
+        let (mut job, _) = batch_manifest(id, &["file"]);
+        job.source_path = src.into();
+        job.target_path = dst.into();
+        job.command_json = job
+            .command_json
+            .replace("file:///root", src)
+            .replace("/cache", dst);
+        store.admit(
+            job,
+            vec![(format!("{src}/file"), format!("{dst}/file"))],
+            1,
+            true,
+        )
+    };
+    let first = submit("first", "file:///root", "/cache").unwrap();
+    let same = submit("same", "file:///root", "/cache").unwrap();
+    submit("child", "file:///root/sub", "/cache/sub").unwrap();
+    submit("ancestor", "file:///root/", "/cache/").unwrap();
+    for (id, src, dst) in [
+        ("different", "file:///ROOT", "/cache"),
+        ("wrong-child", "file:///root", "/cache/other"),
+    ] {
+        assert!(matches!(
+            submit(id, src, dst),
+            Err(curvine_error::FsError::TransferTargetConflict(_))
+        ));
+    }
+
+    // An unknown source among compatible rows must not disappear via SQL NULL semantics.
+    let mut db = admin_client(&url).unwrap();
+    let changed = db
+        .execute(
+            "update transfer_load_runs set template=(template::jsonb - 'source_path')::text
+             where job_id=$1",
+            &[&first.job_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert!(matches!(
+        submit("unknown", "file:///root", "/cache"),
+        Err(curvine_error::FsError::TransferTargetConflict(_))
+    ));
+    // A committed transaction whose reply was lost still replays before the conflict check.
+    assert_eq!(
+        submit("same", "file:///root", "/cache").unwrap().job_id,
+        same.job_id
+    );
+}
+
+#[test]
+fn postgres_batch_and_ordinary_submitters_serialize_on_the_same_target() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let batch = PostgresTransferStore::open(&url).unwrap();
+    batch.configure(true).unwrap();
+    let ordinary = PostgresTransferStore::open(&url).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let (job, files) = batch_manifest("batch", &["file"]);
+    let (a, b) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            start.wait();
+            batch.admit(job, files, 1, true)
+        });
+        start.wait();
+        let second =
+            ordinary.create_or_get_by_request_id_checked(transfer_job("ordinary", "/cache"));
+        (first.join().unwrap(), second)
+    });
+    use curvine_error::FsError::TransferTargetConflict;
+    assert!(matches!(
+        (a, b),
+        (Ok(_), Err(TransferTargetConflict(_))) | (Err(TransferTargetConflict(_)), Ok(_))
+    ));
+    assert_eq!(ordinary.count_active_transfers().unwrap(), 1);
+    ordinary
+        .create_or_get_by_request_id_checked(transfer_job("other", "/ordinary"))
+        .unwrap();
+    let (mut job, _) = batch_manifest("blocked", &["file"]);
+    job.target_path = "/ordinary".into();
+    job.command_json = job.command_json.replace("/cache", "/ordinary");
+    let files = vec![("file:///root/file".into(), "/ordinary/file".into())];
+    assert!(matches!(
+        batch.admit(job, files, 1, true),
+        Err(TransferTargetConflict(_))
+    ));
+}
+
+#[test]
 fn postgres_batch_gate_timeout_records_wait_on_error() {
     let Some((url, _schema)) = test_store_url() else {
         return;

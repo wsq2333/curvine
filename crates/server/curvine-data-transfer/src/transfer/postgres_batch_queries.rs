@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Only exact, byte-equal mappings can bypass the Rust compatibility check.
+// IS NOT TRUE retains ordinary jobs (no run) and unknown source paths.
 pub(super) const CONFLICTS: &str = "
 select j.job_id, j.target_path, r.template::jsonb->>'source_path', r.domain from transfer_jobs j
 left join transfer_load_runs r using(job_id) where j.state in (1,2,3,4,5)
-and (j.target_path=$1 or (j.target_path >= $2 and j.target_path < $3) or j.target_path=any($4))";
+and (j.target_path=$1 or (j.target_path >= $2 and j.target_path < $3) or j.target_path=any($4))
+and (j.target_path=$1 and r.domain collate \"C\"=$5
+     and (r.template::json->>'source_path') collate \"C\"=$6) is not true";
 
 pub(super) const INSERT_PAGES: &str = "
 insert into transfer_load_pages(job_id, files, priority_at)

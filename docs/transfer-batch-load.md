@@ -77,7 +77,8 @@ full. The caller also distinguishes `full`, `stopped`, `timeout` and a
 
 The histogram `transfer_batch_items{operation,kind}` records `received` and
 `accepted` files per decoded hints RPC (including replays, zero accepted on
-error), `conflict_rows` per successful query and `terminal_jobs` per completed
+error), `conflict_rows` returned per successful query after excluding exact
+same-domain source and target matches, and `terminal_jobs` per completed
 summary check, including idle checks. Do not add nested phase durations or
 subtract percentiles. For mean batch submission gate time in milliseconds use
 

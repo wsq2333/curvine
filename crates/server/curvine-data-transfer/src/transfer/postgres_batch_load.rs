@@ -266,8 +266,18 @@ impl LoadBatchStore for PostgresTransferStore {
             let (lo, hi) = child_path_bounds(&job.target_path);
             let ancestors: Vec<String> = ancestor_paths(&job.target_path);
             let rows = times.measure("conflicts", || {
-                tx.query(sql::CONFLICTS, &[&job.target_path, &lo, &hi, &ancestors])
-                    .map_err(postgres_err)
+                tx.query(
+                    sql::CONFLICTS,
+                    &[
+                        &job.target_path,
+                        &lo,
+                        &hi,
+                        &ancestors,
+                        &domain,
+                        &job.source_path,
+                    ],
+                )
+                .map_err(postgres_err)
             })?;
             times.conflict_rows = Some(rows.len());
             for row in rows {
