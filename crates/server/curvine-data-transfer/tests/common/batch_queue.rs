@@ -21,6 +21,9 @@ use super::{
 };
 use std::time::Instant;
 
+#[path = "batch_contention.rs"]
+mod batch_contention;
+
 const SLOTS: u64 = 16;
 const SAMPLES: u64 = 5;
 
