@@ -108,10 +108,12 @@ in a separate maintenance window after verifying its identity.
 
 ### Batch source path cache
 
-On Batch Load startup (including draining), the store tries to add a nullable
+Only when accepting new Batch Load requests does the store try to add a nullable
 `source_root` column and a trigger to `transfer_load_runs` in one transaction.
 The template is authoritative. New writes, including older clients, derive
-the value on insert or template changes. Existing rows are read from the
+the value on insert or template changes. Disabling submissions skips cache
+installation and validation while retaining existing objects for other pools.
+Draining still supports ordered admission. Existing rows are read from the
 template until they leave the queue. No bulk rewrite is required.
 
 The optional migration waits up to 250 ms per lock. If privileges or locks

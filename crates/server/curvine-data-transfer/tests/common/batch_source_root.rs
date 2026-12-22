@@ -86,10 +86,10 @@ fn legacy_rows_and_failed_or_stale_migrations_use_the_template() {
     let mut lock = db.transaction().unwrap();
     lock.batch_execute("lock transfer_load_runs in access share mode")
         .unwrap();
-    assert!(s.configure(false).unwrap());
+    assert!(s.configure(true).unwrap());
     submit(&s, "locked").unwrap();
     lock.rollback().unwrap();
-    assert!(s.configure(false).unwrap());
+    assert!(s.configure(true).unwrap());
     assert_eq!(
         db.query_one(
             "select count(*) from transfer_load_runs where source_root is null",
@@ -122,4 +122,78 @@ fn legacy_rows_and_failed_or_stale_migrations_use_the_template() {
         .unwrap();
     assert!(s.configure(true).unwrap());
     conflict(&s, "legacy");
+}
+
+// Retention and draining do not imply that new manifests are accepted.
+#[test]
+fn draining_a_legacy_queue_does_not_install_the_submission_cache() {
+    use super::{transfer_job, TransferState, TransferStore};
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let mut db = admin_client(&url).unwrap();
+    assert!(!store.configure(false).unwrap());
+    assert!(db
+        .query_one("select to_regclass('transfer_load_runs') is null", &[])
+        .unwrap()
+        .get::<_, bool>(0));
+    db.batch_execute(include_str!("../../src/transfer/postgres_batch_load.sql"))
+        .unwrap();
+    assert!(!store.configure(false).unwrap());
+    db.batch_execute("update transfer_load_maintenance set summary_delay_ms=0")
+        .unwrap();
+    let cache_objects = |db: &mut postgres::Client| -> bool {
+        db.query_one(
+            "select exists(select 1 from pg_attribute where attrelid='transfer_load_runs'::regclass
+                       and attname='source_root' and not attisdropped)
+                   or to_regprocedure('transfer_load_set_source_root()') is not null
+                   or exists(select 1 from pg_trigger where tgrelid='transfer_load_runs'::regclass
+                       and tgname='transfer_load_source_root')",
+            &[],
+        )
+        .unwrap()
+        .get(0)
+    };
+    let writer = PostgresTransferStore::open(&url).unwrap();
+    let id = submit(&writer, "pending").unwrap();
+    assert!(store.configure(false).unwrap());
+    assert!(!cache_objects(&mut db));
+    assert!(store.advance(1).unwrap());
+    let file = store.claim(60_000, 2, 1).unwrap().pop().unwrap();
+    store.complete_files(vec![(file.job.job_id, 1024)]).unwrap();
+    assert!(store.advance(1).unwrap());
+    assert_eq!(
+        store.batch_metadata(&id).unwrap().state,
+        TransferState::Completed
+    );
+    assert!(store.configure(false).unwrap());
+    assert!(!cache_objects(&mut db));
+    store
+        .create_or_get_by_request_id_checked(transfer_job("ordinary", "/elsewhere"))
+        .unwrap();
+    assert_eq!(
+        store
+            .acquire_runnable_transfer("standard", 60_000, 10, 1)
+            .unwrap()
+            .unwrap()
+            .job_id,
+        "job-ordinary"
+    );
+
+    assert!(store.configure(true).unwrap());
+    assert!(cache_objects(&mut db));
+    assert!(store.configure(false).unwrap());
+    assert!(cache_objects(&mut db));
+    // A peer that still accepts submissions must keep deriving source_root.
+    let other = submit(&writer, "peer").unwrap();
+    assert_eq!(
+        db.query_one(
+            "select source_root from transfer_load_runs where job_id=$1",
+            &[&other]
+        )
+        .unwrap()
+        .get::<_, String>(0),
+        "file:///root"
+    );
 }

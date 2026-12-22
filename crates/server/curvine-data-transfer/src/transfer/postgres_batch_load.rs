@@ -307,7 +307,10 @@ impl LoadBatchStore for PostgresTransferStore {
                     }
                     Ok(!legacy)
                 })?;
-                // Run any ACCESS EXCLUSIVE DDL last, after the ownership scan.
+            }
+            // Retained runs need admission and cleanup, but only new submissions
+            // use cached roots. Leave existing objects intact for other writers.
+            if enable {
                 source_root = optional_feature(tx, "cached source root", enable_source_root)?;
             }
             Ok(active)
