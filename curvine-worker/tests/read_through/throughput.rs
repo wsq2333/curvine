@@ -1,0 +1,364 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! T10 preflight only. A: direct, B: real hint admission with isolated sink,
+//! C: Acquire over RPC, trusted in-process claim and Worker data RPC.
+//! The HTTP object fixture is local. There is no kernel mount or background Load.
+use super::*;
+use axum::{
+    body::Body,
+    http::{HeaderMap, Method, Response, Uri},
+    Router,
+};
+use bytes::Bytes;
+use curvine_config::ClusterConf;
+use curvine_fs_api::RpcCode;
+use curvine_master::read_through::{authority::ReadView, Grants};
+use curvine_proto::{
+    AcquireReadThroughRequest as Request, AcquireReadThroughResponse as ResponseGrant,
+    ReadThroughMiss,
+};
+use curvine_rpc::{handler::Frame, message::MessageBuilder};
+use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+use curvine_unified_fs::UnifiedFileSystem;
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Mutex,
+    },
+    time::Instant as Clock,
+};
+
+const N: usize = 1 << 20;
+const ROOT: &str = "s3://probe-bucket";
+const TIMEOUT: Duration = Duration::from_secs(3);
+type Book = Arc<Mutex<Grants>>;
+
+#[derive(Default)]
+struct Counts {
+    head: AtomicUsize,
+    get: AtomicUsize,
+}
+
+async fn source(
+    head_ms: u64,
+    counts: Arc<Counts>,
+    data: Bytes,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(move |method: Method, h: HeaderMap, uri: Uri| {
+        let counts = counts.clone();
+        let data = data.clone();
+        async move {
+            let idx: usize = uri.path().rsplit('/').next().unwrap().parse().unwrap();
+            let mut response = Response::builder()
+                .header("etag", "\"v1\"")
+                .header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+                .header("accept-ranges", "bytes");
+            if method == Method::HEAD {
+                counts.head.fetch_add(1, Relaxed);
+                if head_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(head_ms)).await;
+                }
+                return response
+                    .header("content-length", N)
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            assert_eq!(method, Method::GET);
+            counts.get.fetch_add(1, Relaxed);
+            tokio::time::sleep(Duration::from_millis(22)).await;
+            let mut bounds = 0..N;
+            if let Some(range) = h.get("range") {
+                let (a, b) = range
+                    .to_str()
+                    .unwrap()
+                    .strip_prefix("bytes=")
+                    .unwrap()
+                    .split_once('-')
+                    .unwrap();
+                bounds.start = a.parse().unwrap();
+                if !b.is_empty() {
+                    bounds.end = N.min(b.parse::<usize>().unwrap() + 1);
+                }
+                response = response.status(206).header(
+                    "content-range",
+                    format!("bytes {}-{}/{N}", bounds.start, bounds.end - 1),
+                );
+            }
+            let shift = idx % 251;
+            response
+                .header("content-length", bounds.len())
+                .body(Body::from(
+                    data.slice(bounds.start + shift..bounds.end + shift),
+                ))
+                .unwrap()
+        }
+    });
+    (
+        url,
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+    )
+}
+
+fn ufs(url: &str) -> UfsFileSystem {
+    let conf = [
+        ("s3.endpoint_url", url),
+        ("s3.region_name", "us-east-1"),
+        ("s3.force.path.style", "true"),
+        ("s3.credentials.access", "fixture"),
+        ("s3.credentials.secret", "fixture"),
+        ("s3.credentials.disable_config_load", "true"),
+        ("s3.credentials.disable_ec2_metadata", "true"),
+    ];
+    UfsFileSystem::new(
+        &Path::new(ROOT).unwrap(),
+        conf.into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+        Some(Provider::Opendal),
+    )
+    .unwrap()
+}
+
+struct Release(Book, String);
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().finish(&self.1)
+    }
+}
+
+fn view<'a>(mount: &'a EligibleMount, target: &'a str) -> ReadView<'a> {
+    ReadView {
+        serving_term: Some(1),
+        generation: 1,
+        mount,
+        principal: Some("test"),
+        target,
+        version: "v1",
+        length: N as i64,
+        cached: false,
+        worker: 1,
+        session: "local",
+    }
+}
+
+#[derive(Clone)]
+struct Bench {
+    mount: EligibleMount,
+    book: Book,
+    client: Arc<UfsFileSystem>,
+    worker: Arc<UfsFileSystem>,
+    budget: Arc<EndpointBudget>,
+    probes: Arc<ProbeGate>,
+    expected: Bytes,
+    hints: UnifiedFileSystem,
+}
+
+impl Bench {
+    async fn servers(
+        self,
+        mut master: RpcFrame,
+        mut worker: RpcFrame,
+        ids: std::ops::Range<usize>,
+    ) {
+        for idx in ids {
+            let target = format!("/cache/{idx}");
+            let auth = view(&self.mount, &target);
+            let msg = master.receive().await.unwrap();
+            let req = msg.parse_header::<Request>().unwrap();
+            let reply = auth.acquire(&mut self.book.lock().unwrap(), Clock::now(), &req);
+            master
+                .send(MessageBuilder::success_with_header(&msg, reply).build())
+                .await
+                .unwrap();
+            serve_one(
+                &mut worker,
+                &self.budget,
+                TIMEOUT,
+                TIMEOUT,
+                |ticket| async {
+                    let path = auth.claim(&mut self.book.lock().unwrap(), Clock::now(), &ticket)?;
+                    let lease = Release(self.book.clone(), ticket);
+                    let reader = self.worker.open_ufs(&path).await.unwrap();
+                    Ok(Authorized {
+                        reader,
+                        lease,
+                        length: N as i64,
+                        version: "v1".into(),
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn lane(
+        self,
+        mode: char,
+        ids: std::ops::Range<usize>,
+        barrier: Arc<tokio::sync::Barrier>,
+        clock: Arc<std::sync::OnceLock<Clock>>,
+    ) -> Vec<(u64, u64)> {
+        let (mut ctrl, m) = pair().await;
+        let (mut frame, w) = pair().await;
+        let server = (mode == 'C').then(|| tokio::spawn(self.clone().servers(m, w, ids.clone())));
+        let mut hints = self.hints.clone();
+        let mut drain = hints.isolated_read_hints();
+        let mut samples = Vec::new();
+        barrier.wait().await;
+        clock.get_or_init(Clock::now);
+        for idx in ids {
+            let target = format!("/cache/{idx}");
+            let path = Path::new(format!("{ROOT}/{idx}")).unwrap();
+            let expected = &self.expected[idx % 251..idx % 251 + N];
+            let start = Clock::now();
+            let mut direct = self.client.open_ufs(&path).await.unwrap();
+            let first = if mode == 'C' {
+                let mut p = plan(self.mount.clone());
+                p.key = target.clone();
+                p.probes = self.probes.clone();
+                p.acquire_timeout = TIMEOUT;
+                let control = &mut ctrl;
+                let mount = p.mount.clone();
+                let acquire = async move {
+                    let req = Request {
+                        request_id: idx as u64 + 1,
+                        path: target,
+                        version: "v1".into(),
+                        length: N as i64,
+                        miss: ReadThroughMiss {
+                            term: 1,
+                            generation: 1,
+                            mount_id: 1,
+                            fingerprint: mount.fingerprint().into(),
+                            block_size: mount.block_size(),
+                        },
+                    };
+                    control
+                        .send(
+                            MessageBuilder::new_rpc(RpcCode::AcquireReadThrough)
+                                .proto_header(req)
+                                .build(),
+                        )
+                        .await
+                        .unwrap();
+                    let msg = control.receive().await.unwrap();
+                    let grant = msg.parse_header::<ResponseGrant>().unwrap().grant.unwrap();
+                    ReadChannel::new(
+                        frame,
+                        grant,
+                        "v1".into(),
+                        N as i64,
+                        256 << 10,
+                        TIMEOUT,
+                        Instant::now() + TIMEOUT,
+                    )
+                };
+                let mut reader = ReadThroughReader::new(direct, p, acquire);
+                let first = read(&mut reader, start, expected).await;
+                assert_eq!(reader.proxy_bytes(), N as i64);
+                frame = reader.into_idle().unwrap().into_idle().unwrap();
+                first
+            } else {
+                if mode == 'B' {
+                    hints.async_cache(&Path::new(&target).unwrap()).unwrap();
+                    assert!(drain());
+                }
+                read(&mut direct, start, expected).await
+            };
+            samples.push((first, start.elapsed().as_micros() as u64));
+        }
+        if let Some(task) = server {
+            task.await.unwrap();
+        }
+        samples
+    }
+}
+
+async fn read(r: &mut impl Reader, start: Clock, expected: &[u8]) -> u64 {
+    let mut first = 0;
+    let mut pos = 0;
+    while pos < N {
+        let parts = r.fuse_read(pos as i64, 128 << 10).await.unwrap();
+        if pos == 0 {
+            first = start.elapsed().as_micros() as u64;
+        }
+        let before = pos;
+        for part in parts {
+            let end = pos + part.len();
+            assert!(part.as_slice() == &expected[pos..end]);
+            pos = end;
+        }
+        assert!(pos > before);
+    }
+    r.complete().await.unwrap();
+    first
+}
+
+fn tail(mut v: Vec<u64>) -> (u64, u64) {
+    v.sort_unstable();
+    (
+        v[(95 * v.len()).div_ceil(100) - 1],
+        v[(99 * v.len()).div_ceil(100) - 1],
+    )
+}
+
+#[test]
+#[ignore = "isolated foreground benchmark with loopback object storage"]
+fn read_through_foreground() {
+    let rt = Arc::new(AsyncRuntime::new("preflight", 4, 4));
+    let hints = UnifiedFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
+    rt.block_on(async move {
+        let data=Bytes::from((0..N+251).map(|i|(i%251) as u8).collect::<Vec<_>>());
+        let counts=Arc::new(Counts::default());
+        let head_ms=std::env::var("PROBE_HEAD_MS").map_or(1,|v|v.parse().unwrap());
+        let (url,http)=source(head_ms,counts.clone(),data.clone()).await;
+        let cap=Arc::new(ReadBudget::new(32,8<<20).unwrap());
+        let base=Bench{mount:policy(ROOT),book:Arc::new(Mutex::new(Grants::new(10000,Duration::from_secs(30)).unwrap())),
+            client:Arc::new(ufs(&url)),worker:Arc::new(ufs(&url)),hints,expected:data,
+            budget:Arc::new(EndpointBudget::new(cap.clone(),32,8<<20).unwrap()),probes:ProbeGate::new(64)};
+        for (lanes,each) in [(1,36),(8,24),(32,16)]{
+            for (round,order) in ["ABC","ABC","BCA","CAB"].iter().enumerate(){
+                for mode in order.chars(){
+                    let files=if round==0{2}else{each};
+                    let barrier=Arc::new(tokio::sync::Barrier::new(lanes+1));
+                    let mut tasks=Vec::new();
+                    let mut bench=base.clone();
+                    bench.book=Arc::new(Mutex::new(Grants::new(10000,Duration::from_secs(30)).unwrap()));
+                    let start=Arc::new(std::sync::OnceLock::new());
+                    for i in 0..lanes{
+                        tasks.push(tokio::spawn(bench.clone().lane(mode,i*files..(i+1)*files,barrier.clone(),start.clone())));
+                    }
+                    barrier.wait().await;
+                    let mut all=Vec::new();
+                    for task in tasks{all.extend(task.await.unwrap());}
+                    let elapsed=start.get().unwrap().elapsed().as_secs_f64();
+                    assert_eq!(cap.load().sessions,0);
+                    assert_eq!(all.len(),lanes*files);
+                    let (f95,f99)=tail(all.iter().map(|x|x.0).collect());
+                    let (t95,t99)=tail(all.iter().map(|x|x.1).collect());
+                    let heads=counts.head.swap(0,Relaxed);
+                    let gets=counts.get.swap(0,Relaxed);
+                    let count=all.len();
+                    assert_eq!(gets,count);
+                    println!("\nmeasure,{head_ms},{lanes},{round},{mode},{count},{elapsed},{f95},{f99},{t95},{t99},{heads},{gets}");
+                }
+            }
+        }
+        http.abort();
+    });
+}

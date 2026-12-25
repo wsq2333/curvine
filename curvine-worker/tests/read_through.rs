@@ -201,3 +201,6 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(root).unwrap();
 }
+
+#[path = "read_through/throughput.rs"]
+mod throughput;

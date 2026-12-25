@@ -677,6 +677,14 @@ impl UnifiedFileSystem {
         }
     }
 
+    /// Capture real admission without starting a Transfer client in isolated tests.
+    #[cfg(feature = "test-util")]
+    pub fn isolated_read_hints(&mut self) -> impl FnMut() -> bool {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        self.batch_hints = Some(tx);
+        move || rx.try_recv().is_ok()
+    }
+
     pub fn async_cache(&self, source_path: &Path) -> FsResult<()> {
         self.async_cache_at_mount(source_path, None)
     }
