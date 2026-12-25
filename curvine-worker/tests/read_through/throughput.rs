@@ -22,13 +22,10 @@ use axum::{
     Router,
 };
 use bytes::Bytes;
+use curvine_client_core::block::read_through::acquire as request_grant;
 use curvine_config::ClusterConf;
-use curvine_fs_api::RpcCode;
 use curvine_master::read_through::{authority::ReadView, Grants};
-use curvine_proto::{
-    AcquireReadThroughRequest as Request, AcquireReadThroughResponse as ResponseGrant,
-    ReadThroughMiss,
-};
+use curvine_proto::{AcquireReadThroughRequest as Request, ReadThroughMiss};
 use curvine_rpc::{handler::Frame, message::MessageBuilder};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_unified_fs::UnifiedFileSystem;
@@ -245,7 +242,8 @@ impl Bench {
         barrier: Arc<tokio::sync::Barrier>,
         clock: Arc<std::sync::OnceLock<Clock>>,
     ) -> Vec<(u64, u64)> {
-        let (mut ctrl, m) = pair().await;
+        let (ctrl, m) = pair().await;
+        let mut ctrl = Some(ctrl);
         let (mut frame, w) = pair().await;
         let server = (mode == 'C').then(|| tokio::spawn(self.clone().servers(m, w, ids.clone())));
         let mut hints = self.hints.clone();
@@ -285,16 +283,8 @@ impl Bench {
                             block_size: mount.block_size(),
                         },
                     };
-                    control
-                        .send(
-                            MessageBuilder::new_rpc(RpcCode::AcquireReadThrough)
-                                .proto_header(req)
-                                .build(),
-                        )
-                        .await
-                        .unwrap();
-                    let msg = control.receive().await.unwrap();
-                    let grant = msg.parse_header::<ResponseGrant>().unwrap().grant.unwrap();
+                    let grant = request_grant(control, req).await?;
+                    assert_eq!((grant.worker, grant.session.as_str()), (1, "local"));
                     ReadChannel::new(
                         frame,
                         grant,

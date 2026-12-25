@@ -234,3 +234,86 @@ fn read_through_rejects_mismatched_replies() {
     assert!(run("v1", 3, Outcome::RtAccepted as i32).is_err());
     assert!(matches!(run("v1", 0, 999), Err(ReadFailure::Denied)));
 }
+
+/// Send one request on an exclusive, authenticated Leader connection. The
+/// outer Reader bounds acquisition time, including any connection setup.
+/// Cancellation discards the frame, even halfway through a response.
+pub async fn acquire(
+    slot: &mut Option<RpcFrame>,
+    req: curvine_proto::AcquireReadThroughRequest,
+) -> Result<ReadThroughGrant, ReadFailure> {
+    let mut frame = slot.take().ok_or(ReadFailure::Unavailable)?;
+    let term = req.miss.term;
+    let msg = MessageBuilder::new_rpc(RpcCode::AcquireReadThrough)
+        .proto_header(req)
+        .build();
+    let id = msg.req_id();
+    let seq = msg.seq_id();
+    frame
+        .send(msg)
+        .await
+        .map_err(|_| ReadFailure::Unavailable)?;
+    let response = frame
+        .receive()
+        .await
+        .map_err(|_| ReadFailure::Unavailable)?;
+    if response.is_empty() {
+        return Err(ReadFailure::Unavailable);
+    }
+    if response.code() != i8::from(RpcCode::AcquireReadThrough)
+        || response.req_id() != id
+        || response.seq_id() != seq
+        || response.request_status() != RequestStatus::Rpc
+        || !response.is_success()
+        || response.data_len() != 0
+        || response.header_len() > 4096
+    {
+        return Err(ReadFailure::Invalid);
+    }
+    let reply = response
+        .parse_header::<curvine_proto::AcquireReadThroughResponse>()
+        .map_err(|_| ReadFailure::Invalid)?;
+    let grant = check_grant(reply, term)?;
+    *slot = Some(frame);
+    Ok(grant)
+}
+
+fn check_grant(
+    reply: curvine_proto::AcquireReadThroughResponse,
+    term: u64,
+) -> Result<ReadThroughGrant, ReadFailure> {
+    match (Outcome::from_i32(reply.outcome), reply.grant) {
+        (Some(Outcome::RtAccepted), Some(g))
+            if g.term == term && !g.session.is_empty() && !g.ticket.is_empty() =>
+        {
+            Ok(g)
+        }
+        (Some(Outcome::RtBusy), None) => Err(ReadFailure::Busy),
+        (Some(Outcome::RtBypass | Outcome::RtHit | Outcome::RtStale), None) => {
+            Err(ReadFailure::Unavailable)
+        }
+        (Some(Outcome::RtDenied), None) => Err(ReadFailure::Denied),
+        _ => Err(ReadFailure::Invalid),
+    }
+}
+
+#[test]
+fn read_through_validates_grant_term_and_outcome() {
+    let mut reply = curvine_proto::AcquireReadThroughResponse {
+        grant: Some(ReadThroughGrant {
+            term: 1,
+            ticket: "once".into(),
+            session: "worker".into(),
+            worker: 1,
+        }),
+        outcome: Outcome::RtAccepted as i32,
+    };
+    assert!(check_grant(reply.clone(), 1).is_ok());
+    assert_eq!(check_grant(reply.clone(), 2), Err(ReadFailure::Invalid));
+    reply.outcome = Outcome::RtBusy as i32;
+    assert_eq!(check_grant(reply.clone(), 1), Err(ReadFailure::Invalid));
+    reply.grant = None;
+    assert_eq!(check_grant(reply.clone(), 1), Err(ReadFailure::Busy));
+    reply.outcome = 999;
+    assert_eq!(check_grant(reply, 1), Err(ReadFailure::Invalid));
+}
