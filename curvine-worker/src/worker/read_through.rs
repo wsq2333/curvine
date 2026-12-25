@@ -99,3 +99,35 @@ fn read_through_admission_rolls_back_partial_reservations() {
     assert_eq!(b.load().sessions, 0);
     assert!(b.try_enter(u32::MAX).is_none());
 }
+
+/// Construct once per configured endpoint, shared by all of its connections.
+pub struct EndpointBudget {
+    worker: Arc<ReadBudget>,
+    endpoint: ReadBudget,
+}
+
+impl EndpointBudget {
+    pub fn new(worker: Arc<ReadBudget>, sessions: usize, bytes: usize) -> Option<Self> {
+        Some(Self {
+            worker,
+            endpoint: ReadBudget::new(sessions, bytes)?,
+        })
+    }
+
+    pub fn try_enter(&self, size: u32) -> Option<(Permit, Permit)> {
+        Some((self.worker.try_enter(size)?, self.endpoint.try_enter(size)?))
+    }
+}
+#[test]
+fn read_through_endpoints_share_a_worker_limit() {
+    let w = Arc::new(ReadBudget::new(2, 12).unwrap());
+    let a = EndpointBudget::new(w.clone(), 1, 8).unwrap();
+    let b = EndpointBudget::new(w.clone(), 1, 8).unwrap();
+    let first = a.try_enter(6).unwrap();
+    assert!(a.try_enter(1).is_none());
+    assert!(b.try_enter(7).is_none());
+    let second = b.try_enter(6).unwrap();
+    assert_eq!(w.load().sessions, 2);
+    drop((first, second));
+    assert_eq!(w.load().bytes, 0);
+}
