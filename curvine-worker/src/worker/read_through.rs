@@ -131,3 +131,4 @@ fn read_through_endpoints_share_a_worker_limit() {
     drop((first, second));
     assert_eq!(w.load().bytes, 0);
 }
+pub mod stream;
