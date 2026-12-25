@@ -144,3 +144,11 @@ mod tests {
         assert!(policy.validate(&m, &limits).is_err());
     }
 }
+
+/// Per-session counters. The Master timestamps receipt with its own clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadLoad {
+    pub sessions: usize,
+    pub bytes: usize,
+    pub full: bool,
+}

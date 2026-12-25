@@ -194,3 +194,66 @@ mod tests {
         assert_eq!(src.path(), "/root/item");
     }
 }
+
+/// Placement prefilters health, capacity and session identity. Stale
+/// observations never override the authoritative worker inventory.
+pub struct Candidate<'a> {
+    pub id: u32,
+    pub session: &'a str,
+    pub current_session: &'a str,
+    pub received: Instant,
+    pub writable: bool,
+    pub available: u64,
+    pub load: curvine_config::read_through::ReadLoad,
+}
+
+pub fn select<'a, 'b>(
+    candidates: &'a [Candidate<'b>],
+    now: Instant,
+    max_age: std::time::Duration,
+    size: u64,
+) -> Option<&'a Candidate<'b>> {
+    candidates
+        .iter()
+        .filter(|w| {
+            w.writable
+                && !w.load.full
+                && w.available >= size
+                && !w.session.is_empty()
+                && w.session == w.current_session
+                && now
+                    .checked_duration_since(w.received)
+                    .is_some_and(|age| age < max_age)
+        })
+        .min_by_key(|w| {
+            (
+                w.load.bytes,
+                w.load.sessions,
+                std::cmp::Reverse(w.available),
+                w.id,
+            )
+        })
+}
+
+#[test]
+fn read_through_filters_stale_and_saturated_nodes() {
+    use std::time::Duration;
+    let now = Instant::now();
+    let make = |id| Candidate {
+        id,
+        session: "live",
+        current_session: "live",
+        received: now,
+        writable: true,
+        available: 100,
+        load: Default::default(),
+    };
+    let mut set = [make(1), make(2), make(3), make(4)];
+    set[0].session = "old";
+    set[1].load.full = true;
+    set[2].load.bytes = 32;
+    let age = Duration::from_secs(2);
+    assert_eq!(select(&set, now, age, 10).unwrap().id, 4);
+    assert!(select(&set, now + age, age, 10).is_none());
+    assert!(select(&set, now, age, 101).is_none());
+}
