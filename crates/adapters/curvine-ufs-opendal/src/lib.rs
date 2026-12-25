@@ -413,6 +413,7 @@ impl ReadPolicy {
 
 /// OpenDAL Reader implementation
 pub struct OpendalReader {
+    pinned_etag: Option<String>,
     pub read_source: curvine_fs_api::UfsReadSource,
     operator: Operator,
     path: Path,
@@ -429,7 +430,63 @@ pub struct OpendalReader {
     operation_timeout: Duration,
 }
 
+impl OpendalFileSystem {
+    /// Opt-in only. Every sequential and resumed GET must match the open-time ETag.
+    pub async fn open_read_through(&self, path: &Path) -> FsResult<OpendalReader> {
+        self.open_inner(path, true).await
+    }
+
+    async fn open_inner(&self, path: &Path, pin: bool) -> FsResult<OpendalReader> {
+        let object_path = self.get_object_path(path)?;
+
+        let metadata = self
+            .with_deadline("open-stat", &object_path, async {
+                self.operator
+                    .stat(&object_path)
+                    .await
+                    .map_err(|e| opendal_error("Failed to stat file", &object_path, e))
+            })
+            .await?;
+        let status = Self::read_status(path, &metadata);
+
+        let pinned_etag = if pin {
+            let etag = metadata.etag().unwrap_or_default();
+            if !self.operator.info().full_capability().read_with_if_match
+                || etag.len() < 3
+                || !etag.starts_with('"')
+                || !etag.ends_with('"')
+                || etag[1..etag.len() - 1].contains(['"', '\r', '\n'])
+            {
+                return err_box!("read-through requires a strong conditional read");
+            }
+            Some(etag.to_owned())
+        } else {
+            None
+        };
+        Ok(OpendalReader {
+            pinned_etag,
+            read_source: Default::default(),
+            operator: self.operator.clone(),
+            path: path.clone(),
+            object_path,
+            length: status.len,
+            pos: 0,
+            chunk: DataSlice::Empty,
+            chunk_size: self.read_chunk_size,
+            concurrent: self.read_concurrent,
+            byte_stream: None,
+            status,
+            read_policy: ReadPolicy::Sequential,
+            operation_timeout: self.operation_timeout,
+        })
+    }
+}
+
 impl OpendalReader {
+    pub fn pinned_etag(&self) -> Option<&str> {
+        self.pinned_etag.as_deref()
+    }
+
     /// Fetch the next chunk without the outer deadline; see [`Reader::read_chunk0`].
     async fn read_chunk0_inner(&mut self) -> FsResult<DataSlice> {
         if !self.has_remaining() {
@@ -445,10 +502,11 @@ impl OpendalReader {
                 .saturating_add(self.chunk_size as u64)
                 .min(self.length as u64);
 
-            let data = self
-                .operator
-                .read_with(&self.object_path)
-                .range(start..end)
+            let mut request = self.operator.read_with(&self.object_path).range(start..end);
+            if let Some(tag) = self.pinned_etag() {
+                request = request.if_match(tag);
+            }
+            let data = request
                 .await
                 .map_err(|e| opendal_error("Failed to read random range", &self.object_path, e))?
                 .to_bytes();
@@ -468,10 +526,15 @@ impl OpendalReader {
         }
 
         if self.byte_stream.is_none() {
-            let reader = read_metrics::for_stream(&self.operator, self.read_source)
+            let operator = read_metrics::for_stream(&self.operator, self.read_source);
+            let mut request = operator
                 .reader_with(&self.object_path)
                 .chunk(self.chunk_size)
-                .concurrent(self.concurrent)
+                .concurrent(self.concurrent);
+            if let Some(tag) = self.pinned_etag() {
+                request = request.if_match(tag);
+            }
+            let reader = request
                 .await
                 .map_err(|e| opendal_error("Failed to create reader", &self.object_path, e))?;
 
@@ -1429,33 +1492,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
     }
 
     async fn open(&self, path: &Path) -> FsResult<OpendalReader> {
-        let object_path = self.get_object_path(path)?;
-
-        let metadata = self
-            .with_deadline("open-stat", &object_path, async {
-                self.operator
-                    .stat(&object_path)
-                    .await
-                    .map_err(|e| opendal_error("Failed to stat file", &object_path, e))
-            })
-            .await?;
-        let status = Self::read_status(path, &metadata);
-
-        Ok(OpendalReader {
-            read_source: Default::default(),
-            operator: self.operator.clone(),
-            path: path.clone(),
-            object_path,
-            length: status.len,
-            pos: 0,
-            chunk: DataSlice::Empty,
-            chunk_size: self.read_chunk_size,
-            concurrent: self.read_concurrent,
-            byte_stream: None,
-            status,
-            read_policy: ReadPolicy::Sequential,
-            operation_timeout: self.operation_timeout,
-        })
+        self.open_inner(path, false).await
     }
 
     async fn rename(&self, src: &Path, dst: &Path) -> FsResult<bool> {

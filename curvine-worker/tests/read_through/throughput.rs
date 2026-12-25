@@ -40,6 +40,7 @@ use std::{
     time::Instant as Clock,
 };
 
+const TAG: &str = "\"v1\"";
 const N: usize = 1 << 20;
 const ROOT: &str = "s3://probe-bucket";
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -49,6 +50,7 @@ type Book = Arc<Mutex<Grants>>;
 struct Counts {
     head: AtomicUsize,
     get: AtomicUsize,
+    conditioned: AtomicUsize,
 }
 
 async fn source(
@@ -79,6 +81,12 @@ async fn source(
             }
             assert_eq!(method, Method::GET);
             counts.get.fetch_add(1, Relaxed);
+            if h.get("if-match").is_some_and(|v| v == TAG) {
+                counts.conditioned.fetch_add(1, Relaxed);
+                if idx == 9999 {
+                    return response.status(412).body(Body::empty()).unwrap();
+                }
+            }
             tokio::time::sleep(Duration::from_millis(22)).await;
             let mut bounds = 0..N;
             if let Some(range) = h.get("range") {
@@ -111,6 +119,30 @@ async fn source(
         url,
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
     )
+}
+
+async fn pinned(fs: &UfsFileSystem, path: &Path) -> curvine_unified_fs::UfsReader {
+    let UfsFileSystem::Opendal(fs) = fs else {
+        panic!("expected OpenDAL")
+    };
+    let reader = fs.open_read_through(path).await.unwrap();
+    assert_eq!(reader.pinned_etag(), Some(TAG));
+    curvine_unified_fs::UfsReader::Opendal(reader)
+}
+
+#[tokio::test]
+async fn read_through_rejects_replaced_object_on_stream_and_resume() {
+    let counts = Arc::new(Counts::default());
+    let (url, http) = source(0, counts.clone(), Bytes::from(vec![0; N + 251])).await;
+    let fs = ufs(&url);
+    let path = Path::new(format!("{ROOT}/9999")).unwrap();
+    for pos in [0, 4096] {
+        let mut r = pinned(&fs, &path).await;
+        r.seek(pos).await.unwrap();
+        assert!(r.async_read(Some(32)).await.is_err());
+    }
+    assert_eq!(counts.conditioned.load(Relaxed), 2);
+    http.abort();
 }
 
 fn ufs(url: &str) -> UfsFileSystem {
@@ -147,7 +179,7 @@ fn view<'a>(mount: &'a EligibleMount, target: &'a str) -> ReadView<'a> {
         mount,
         principal: Some("test"),
         target,
-        version: "v1",
+        version: TAG,
         length: N as i64,
         cached: false,
         worker: 1,
@@ -192,12 +224,12 @@ impl Bench {
                 |ticket| async {
                     let path = auth.claim(&mut self.book.lock().unwrap(), Clock::now(), &ticket)?;
                     let lease = Release(self.book.clone(), ticket);
-                    let reader = self.worker.open_ufs(&path).await.unwrap();
+                    let reader = pinned(&self.worker, &path).await;
                     Ok(Authorized {
                         reader,
                         lease,
                         length: N as i64,
-                        version: "v1".into(),
+                        version: TAG.into(),
                     })
                 },
             )
@@ -226,9 +258,14 @@ impl Bench {
             let path = Path::new(format!("{ROOT}/{idx}")).unwrap();
             let expected = &self.expected[idx % 251..idx % 251 + N];
             let start = Clock::now();
-            let mut direct = self.client.open_ufs(&path).await.unwrap();
+            let mut direct = if mode == 'C' {
+                pinned(&self.client, &path).await
+            } else {
+                self.client.open_ufs(&path).await.unwrap()
+            };
             let first = if mode == 'C' {
                 let mut p = plan(self.mount.clone());
+                p.version = TAG.into();
                 p.key = target.clone();
                 p.probes = self.probes.clone();
                 p.acquire_timeout = TIMEOUT;
@@ -238,7 +275,7 @@ impl Bench {
                     let req = Request {
                         request_id: idx as u64 + 1,
                         path: target,
-                        version: "v1".into(),
+                        version: TAG.into(),
                         length: N as i64,
                         miss: ReadThroughMiss {
                             term: 1,
@@ -261,7 +298,7 @@ impl Bench {
                     ReadChannel::new(
                         frame,
                         grant,
-                        "v1".into(),
+                        TAG.into(),
                         N as i64,
                         256 << 10,
                         TIMEOUT,

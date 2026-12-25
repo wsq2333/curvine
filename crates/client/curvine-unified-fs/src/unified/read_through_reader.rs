@@ -55,6 +55,14 @@ pub struct ReadThroughReader<F> {
 impl<F> ReadThroughReader<F> {
     /// The acquisition future must be lazy and bound to this mounted source.
     pub fn new(direct: UfsReader, plan: ReadPlan, acquire: F) -> Self {
+        let failed = match &direct {
+            #[cfg(feature = "opendal")]
+            UfsReader::Opendal(r) => r.pinned_etag() != Some(plan.version.as_str()),
+            // Local files are used by the isolated immutable fixture.
+            UfsReader::Local(_) => false,
+            #[cfg(any(feature = "cosn", feature = "oss-hdfs"))]
+            _ => true,
+        };
         Self {
             direct,
             plan,
@@ -63,7 +71,7 @@ impl<F> ReadThroughReader<F> {
             channel: None,
             pos: 0,
             chunk: DataSlice::Empty,
-            failed: false,
+            failed,
             direct_only: false,
             served: 0,
         }

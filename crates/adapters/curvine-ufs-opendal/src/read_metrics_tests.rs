@@ -95,6 +95,7 @@ fn reader(store: &Arc<Store>, path: &str, source: UfsReadSource) -> OpendalReade
         operator = operator.layer(RetryLayer::new().with_min_delay(Duration::from_millis(1)));
     }
     OpendalReader {
+        pinned_etag: None,
         read_source: source,
         operator,
         path: Path::from_str("/test").unwrap(),
