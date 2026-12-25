@@ -107,6 +107,8 @@ pub enum RpcCode {
     WriteBlocksBatch = 82,
     WriteCommitsBatch = 83,
     WriteReplicationBlock = 84,
+    AcquireReadThrough = 85,
+    ReadThrough = 86,
 }
 
 impl fmt::Display for RpcCode {

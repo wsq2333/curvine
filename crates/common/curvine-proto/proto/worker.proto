@@ -256,3 +256,18 @@ message FileWriteData {
 message FilesBatchWriteResponse {
     repeated bool results = 1;
 }
+
+// No source URL or credentials on the client data channel. Only Open
+// carries a ticket. The remaining frames use the connection's request ID.
+message ReadThroughCommand {
+    required uint32 protocol = 1;
+    required int64 offset = 2;
+    required uint32 size = 3;
+    optional string ticket = 4;
+}
+message ReadThroughFrame {
+    required ReadThroughOutcome outcome = 1;
+    required int64 offset = 2;
+    required bool eof = 3;
+    optional string version = 4;
+}

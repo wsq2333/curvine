@@ -285,3 +285,13 @@ message ServerCompatibilityInfoProto {
     required CompatibilityModeProto compatibility_mode = 4 [default = COMPATIBILITY_MODE_PROTO_DIAGNOSE];
     repeated string blocked_versions = 5;
 }
+
+// Unknown outcomes must fail closed. Busy and bypass allow independent UFS reads.
+enum ReadThroughOutcome {
+    RT_DENIED = 0;
+    RT_BUSY = 1;
+    RT_BYPASS = 2;
+    RT_STALE = 3;
+    RT_ACCEPTED = 4;
+    RT_HIT = 5;
+}

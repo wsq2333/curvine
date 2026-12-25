@@ -543,3 +543,30 @@ message CreateLeaderSnapshotResponse {
     required string dir = 1;
     required uint64 cost_ms = 2;
 }
+
+// Separate from the legacy GetBlockLocations response (required blocks).
+// A missing or stale snapshot never authorizes a read-through attempt.
+message ReadThroughMiss {
+    required uint64 term = 1;
+    required uint64 generation = 2;
+    required uint32 mount_id = 3;
+    required string fingerprint = 4;
+    required int64 block_size = 5;
+}
+message AcquireReadThroughRequest {
+    required ReadThroughMiss miss = 1;
+    required string path = 2;
+    required string version = 3;
+    required int64 length = 4;
+    required uint64 request_id = 5;
+}
+message ReadThroughGrant {
+    required string ticket = 1;
+    required uint32 worker = 2;
+    required string session = 3;
+    required uint64 term = 4;
+}
+message AcquireReadThroughResponse {
+    required ReadThroughOutcome outcome = 1;
+    optional ReadThroughGrant grant = 2;
+}
