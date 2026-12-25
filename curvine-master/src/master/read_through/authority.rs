@@ -1,0 +1,196 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Input from the authenticated dispatcher under the namespace read guard.
+//! No RPC registration until trusted identities and invalidation are available.
+use super::{Grants, Outcome, Request};
+use crate::master::MasterMonitor;
+use curvine_config::read_through::{EligibleMount, Route};
+use curvine_fs_api::Path;
+use curvine_proto::AcquireReadThroughResponse;
+use std::time::Instant;
+
+/// All values here come from the server, never from a decoded request.
+/// The caller re-resolves the canonical name and ACL for both operations.
+pub struct ReadView<'a> {
+    pub serving_term: Option<u64>,
+    pub generation: u64,
+    pub mount: &'a EligibleMount,
+    pub principal: Option<&'a str>,
+    pub target: &'a str,
+    pub version: &'a str,
+    pub length: i64,
+    pub cached: bool,
+    pub worker: u32,
+    pub session: &'a str,
+}
+
+pub fn serving_term(monitor: &MasterMonitor) -> Option<u64> {
+    let term = monitor.term();
+    (monitor.is_serving() && term == monitor.term()).then_some(term)
+}
+
+impl ReadView<'_> {
+    fn resolve(&self, r: &Request) -> Result<Path, Outcome> {
+        let m = self.mount.info();
+        let miss = &r.miss;
+        if self.principal.is_none_or(str::is_empty)
+            || r.path != self.target
+            || m.mount_id != miss.mount_id
+            || self.mount.fingerprint() != miss.fingerprint
+        {
+            return Err(Outcome::RtDenied);
+        }
+        let prefix = m.cv_path.trim_end_matches('/');
+        let relative = self
+            .target
+            .strip_prefix(prefix)
+            .and_then(|v| v.strip_prefix('/'))
+            .ok_or(Outcome::RtDenied)?;
+        if relative.split('/').any(|s| matches!(s, "" | "." | ".."))
+            || relative.contains(['%', '?', '#', '\\', '\0'])
+        {
+            return Err(Outcome::RtDenied);
+        }
+        if self.serving_term != Some(miss.term)
+            || self.generation != miss.generation
+            || miss.block_size != self.mount.block_size()
+            || self.version.is_empty()
+            || self.version != r.version
+            || self.length != r.length
+        {
+            return Err(Outcome::RtStale);
+        }
+        if self.cached {
+            return Err(Outcome::RtHit);
+        }
+        if self.mount.route(self.length, 0, true) != Route::Proxy {
+            return Err(Outcome::RtBypass);
+        }
+        let target = Path::new(self.target).map_err(|_| Outcome::RtDenied)?;
+        m.get_ufs_path(&target).map_err(|_| Outcome::RtDenied)
+    }
+
+    pub fn acquire(
+        &self,
+        book: &mut Grants,
+        now: Instant,
+        r: &Request,
+    ) -> AcquireReadThroughResponse {
+        let result = self
+            .resolve(r)
+            .and_then(|_| book.issue(now, self.principal.unwrap(), r, self.worker, self.session));
+        match result {
+            Ok(grant) => AcquireReadThroughResponse {
+                outcome: Outcome::RtAccepted as i32,
+                grant: Some(grant),
+            },
+            Err(reason) => AcquireReadThroughResponse {
+                outcome: reason as i32,
+                grant: None,
+            },
+        }
+    }
+
+    pub fn claim(&self, book: &mut Grants, now: Instant, ticket: &str) -> Result<Path, Outcome> {
+        let term = self.serving_term.ok_or(Outcome::RtStale)?;
+        let req = book.claim(
+            now,
+            ticket,
+            self.principal.ok_or(Outcome::RtDenied)?,
+            self.worker,
+            self.session,
+            term,
+        )?;
+        self.resolve(&req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use curvine_config::{read_through::ReadPolicy, MasterConf};
+    use curvine_model::{MountInfo, Provider};
+    use curvine_proto::ReadThroughMiss;
+    use std::time::Duration;
+    #[test]
+    fn read_through_revalidates_authority_at_claim() {
+        let mount = ReadPolicy {
+            enabled: true,
+            immutable: true,
+            direct_ufs: true,
+        }
+        .validate(
+            &MountInfo {
+                cv_path: "/cache".into(),
+                ufs_path: "s3://bucket/root".into(),
+                provider: Some(Provider::Opendal),
+                replicas: Some(1),
+                auto_cache: true,
+                block_size: Some(1 << 20),
+                ..Default::default()
+            },
+            &MasterConf::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let mut v = ReadView {
+            serving_term: None,
+            generation: 5,
+            mount: &mount,
+            principal: Some("a"),
+            target: "/cache/item",
+            version: "v1",
+            length: 42,
+            cached: false,
+            worker: 1,
+            session: "s",
+        };
+        let mut r = Request {
+            request_id: 1,
+            path: v.target.into(),
+            version: "v1".into(),
+            length: 42,
+            miss: ReadThroughMiss {
+                term: 7,
+                generation: 5,
+                mount_id: 0,
+                fingerprint: mount.fingerprint().into(),
+                block_size: 1 << 20,
+            },
+        };
+        let mut b = Grants::new(4, Duration::from_secs(1)).unwrap();
+        let now = Instant::now();
+        assert_eq!(v.acquire(&mut b, now, &r).outcome(), Outcome::RtStale);
+        v.serving_term = Some(7);
+        r.path = "/cache/../item".into();
+        assert_eq!(v.acquire(&mut b, now, &r).outcome(), Outcome::RtDenied);
+        r.path = v.target.into();
+        v.principal = None;
+        assert_eq!(v.acquire(&mut b, now, &r).outcome(), Outcome::RtDenied);
+        v.principal = Some("a");
+        let t = v.acquire(&mut b, now, &r).grant.unwrap().ticket;
+        v.session = "old";
+        assert!(v.claim(&mut b, now, &t).is_err());
+        v.session = "s";
+        v.generation += 1;
+        assert!(matches!(v.claim(&mut b, now, &t), Err(Outcome::RtStale)));
+        b.finish(&t);
+        r.request_id = 2;
+        r.miss.generation = v.generation;
+        let t = v.acquire(&mut b, now, &r).grant.unwrap().ticket;
+        let src = v.claim(&mut b, now, &t).unwrap();
+        assert_eq!(src.path(), "/root/item");
+    }
+}
