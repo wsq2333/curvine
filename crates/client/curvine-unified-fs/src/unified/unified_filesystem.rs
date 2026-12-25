@@ -2261,3 +2261,7 @@ mod tests {
         stop_master();
     }
 }
+
+#[cfg(test)]
+#[path = "read_through_probe.rs"]
+mod read_through_probe;
