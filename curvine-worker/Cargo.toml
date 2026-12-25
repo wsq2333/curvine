@@ -56,6 +56,7 @@ bytes = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+curvine-unified-fs = { workspace = true, features = ["opendal-s3"] }
 tokio = { workspace = true, features = ["test-util"] }
 curvine-master = { workspace = true }
 prost = { workspace = true }

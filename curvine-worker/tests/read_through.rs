@@ -1,0 +1,203 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use curvine_client_core::block::read_through::ReadChannel;
+use curvine_config::{
+    read_through::{EligibleMount, ReadPolicy},
+    MasterConf,
+};
+use curvine_fs_api::{Path, Reader};
+use curvine_model::{MountInfo, Provider};
+use curvine_proto::{ReadThroughGrant, ReadThroughOutcome as Outcome};
+use curvine_rpc::handler::RpcFrame;
+use curvine_unified_fs::{
+    read_probe::ProbeGate,
+    read_through_reader::{ReadPlan, ReadThroughReader},
+    UfsFileSystem,
+};
+use curvine_worker::read_through::{
+    stream::{serve_one, Authorized},
+    EndpointBudget, ReadBudget,
+};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::Instant,
+};
+
+async fn pair() -> (RpcFrame, RpcFrame) {
+    let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (c, s) = tokio::join!(TcpStream::connect(l.local_addr().unwrap()), l.accept());
+    let frame = |stream: TcpStream| {
+        stream.set_nodelay(true).unwrap();
+        RpcFrame::with_client(stream, 64 * 1024)
+    };
+    (frame(c.unwrap()), frame(s.unwrap().0))
+}
+
+fn policy(root: &str) -> EligibleMount {
+    ReadPolicy {
+        enabled: true,
+        direct_ufs: true,
+        immutable: true,
+    }
+    .validate(
+        &MountInfo {
+            cv_path: "/cache".into(),
+            ufs_path: root.into(),
+            mount_id: 1,
+            auto_cache: true,
+            block_size: Some(16 << 20),
+            replicas: Some(1),
+            provider: Some(Provider::Opendal),
+            ..Default::default()
+        },
+        &MasterConf::default(),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn plan(mount: EligibleMount) -> ReadPlan {
+    ReadPlan {
+        mount,
+        version: "v1".into(),
+        peer_supported: true,
+        key: "file".into(),
+        probes: ProbeGate::new(16),
+        acquire_timeout: Duration::from_millis(2),
+    }
+}
+
+#[tokio::test]
+async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
+    use curvine_rpc::handler::Frame;
+    let root = std::env::temp_dir().join(curvine_runtime::common::Utils::uuid());
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("file");
+    std::fs::write(&file, b"abcdefghijkl").unwrap();
+    let uri = format!("file://{}", root.display());
+    let path = Path::new(format!("{uri}/file")).unwrap();
+    let fs = UfsFileSystem::new(&path, Default::default(), None).unwrap();
+    let worker = Arc::new(ReadBudget::new(1, 4).unwrap());
+    for case in [
+        "disconnect",
+        "seek",
+        "deny",
+        "stall",
+        "bad-version",
+        "close",
+        "short",
+        "eof",
+    ] {
+        let (c, mut s) = pair().await;
+        let budget = EndpointBudget::new(worker.clone(), 1, 4).unwrap();
+        let upstream = fs.open_ufs(&path).await.unwrap();
+        let task = tokio::spawn(async move {
+            if case == "disconnect" {
+                let req = s.receive().await.unwrap();
+                let msg = curvine_rpc::message::MessageBuilder::success_with_header(
+                    &req,
+                    curvine_proto::ReadThroughFrame {
+                        outcome: Outcome::RtAccepted as i32,
+                        offset: 0,
+                        eof: false,
+                        version: Some("v1".into()),
+                    },
+                )
+                .data(curvine_io::DataSlice::Bytes(bytes::Bytes::from_static(
+                    b"abcd",
+                )))
+                .build();
+                s.send(msg).await.unwrap();
+                return Ok(());
+            }
+            serve_one(
+                &mut s,
+                &budget,
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                |_| async move {
+                    if case == "deny" {
+                        return Err(Outcome::RtDenied);
+                    }
+                    if case == "stall" {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    Ok(Authorized {
+                        reader: upstream,
+                        length: if case == "short" { 13 } else { 12 },
+                        version: if case == "bad-version" { "v2" } else { "v1" }.into(),
+                        lease: (),
+                    })
+                },
+            )
+            .await
+        });
+        let direct = fs.open_ufs(&path).await.unwrap();
+        let ch = ReadChannel::new(
+            c,
+            ReadThroughGrant {
+                ticket: "probe".into(),
+                ..Default::default()
+            },
+            "v1".into(),
+            12,
+            4,
+            if case == "stall" {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_secs(1)
+            },
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        let mut r = ReadThroughReader::new(direct, plan(policy(&uri)), async move { Ok(ch) });
+        match case {
+            "deny" | "bad-version" | "short" => assert!(r.fuse_read(0, 4).await.is_err()),
+            "seek" | "close" => {
+                assert_eq!(r.fuse_read(0, 2).await.unwrap()[0].as_slice(), b"ab");
+                if case == "seek" {
+                    assert_eq!(r.fuse_read(6, 3).await.unwrap()[0].as_slice(), b"ghi");
+                }
+            }
+            _ => {
+                let chunks = r.fuse_read(0, 12).await.unwrap();
+                let actual: Vec<_> = chunks.iter().flat_map(|v| v.as_slice()).copied().collect();
+                assert_eq!(actual, b"abcdefghijkl");
+                assert_eq!(
+                    r.proxy_bytes(),
+                    match case {
+                        "stall" => 0,
+                        "disconnect" => 4,
+                        _ => 12,
+                    }
+                );
+            }
+        }
+        r.complete().await.unwrap();
+        drop(r);
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(case, "close" | "eof" | "short" | "deny") {
+            result.unwrap()
+        }
+        assert_eq!(worker.load().sessions, 0);
+        assert_eq!(worker.load().bytes, 0);
+    }
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
