@@ -1035,6 +1035,98 @@ fn batch_manifest(id: &str, names: &[&str]) -> (TransferJobRecord, Vec<(String, 
     (job, paths)
 }
 
+/// A durable file ID identifies shared work, not a particular authorized
+/// publisher. Exercise the existing success-after-takeover contract explicitly.
+#[test]
+fn read_through_probe_shared_identity_and_late_success() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let mut db = admin_client(&url).unwrap();
+    let first = PostgresTransferStore::open(&url).unwrap();
+    first.configure(true).unwrap();
+    let mut keys = Vec::new();
+    for id in ["original", "joined"] {
+        let (job, files) = batch_manifest(id, &["object"]);
+        let run = first.admit(job, files, 1, false).unwrap();
+        let row = db
+            .query_one(
+                "select files->0->>2 from transfer_load_pages where job_id=$1",
+                &[&run.job_id],
+            )
+            .unwrap();
+        keys.push(row.get::<_, String>(0));
+        first.advance(8).unwrap();
+    }
+    assert_ne!(keys[0], keys[1]);
+    let rows = db
+        .query(
+            "select f.report_key, count(*) from transfer_load_files f
+         join transfer_load_members m on f.id=m.file_id group by f.report_key",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), keys[0]);
+    assert_eq!(rows[0].get::<_, i64>(1), 2);
+    let old = first.claim(60000, 3, 1).unwrap().pop().unwrap();
+    assert_eq!(old.job.job_id, keys[0]);
+    assert!(first
+        .start_file(old.id, old.attempt, 123, 7, "first".into(), 60000)
+        .unwrap());
+    drop(first);
+
+    let second = PostgresTransferStore::open(&url).unwrap();
+    second.configure(true).unwrap();
+    db.batch_execute(
+        "update transfer_load_files set due=now()-interval '1 minute';
+         update transfer_load_batches set ready_at=now()",
+    )
+    .unwrap();
+    let expired = second.claim(60000, 3, 1).unwrap().pop().unwrap();
+    let probe = expired.probe.unwrap();
+    assert_eq!(probe.session, "first");
+    second
+        .finish_probe(expired.id, expired.attempt, probe, None)
+        .unwrap();
+    db.batch_execute("update transfer_load_batches set ready_at=now()")
+        .unwrap();
+    let new = second.claim(60000, 3, 1).unwrap().pop().unwrap();
+    assert_eq!(new.job.job_id, old.job.job_id);
+    assert_eq!(new.attempt, old.attempt + 1);
+    assert!(second
+        .start_file(new.id, new.attempt, 123, 8, "second".into(), 60000)
+        .unwrap());
+    let late = TransferTaskReport {
+        job_id: old.job.job_id.clone(),
+        run_id: 1,
+        task_id: format!("{}_task_0", old.job.job_id),
+        attempt_id: old.attempt,
+        worker_id: 7,
+        worker_session_id: "first".into(),
+        state: TransferTaskState::Completed,
+        progress: TransferProgress {
+            loaded_size: 123,
+            ..Default::default()
+        },
+        now_ms: 10,
+        stale_deadline_at: 1000,
+        result_inline: None,
+        result_ref: None,
+        result_size: None,
+    };
+    assert!(second.report(late).unwrap());
+    let row = db
+        .query_one(
+            "select state, bytes, dispatch_seq from transfer_load_files where id=$1",
+            &[&old.id],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 3);
+    assert_eq!(row.get::<_, i64>(1), 123);
+    assert_eq!(row.get::<_, i64>(2) as u64, new.attempt);
+}
+
 #[test]
 fn postgres_batch_status_pages_all_members_without_reading_the_manifest() {
     use std::collections::HashSet;

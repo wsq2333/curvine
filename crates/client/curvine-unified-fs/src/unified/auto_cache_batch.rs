@@ -292,6 +292,27 @@ async fn submit_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // This fallback is intentional for legacy hints. A protected submission
+    // must negotiate separately to avoid silently losing its publish guard.
+    #[test]
+    fn read_through_probe_unsupported_peer_selects_legacy_load() {
+        let mount = MountValue::new(MountInfo {
+            cv_path: "/cache".into(),
+            ufs_path: "file:///data".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let path = Path::from_str("/cache/object").unwrap();
+        assert!(matches!(
+            route_hint(&mount, &path, true).unwrap(),
+            HintRoute::Batch(_)
+        ));
+        assert!(matches!(
+            route_hint(&mount, &path, false).unwrap(),
+            HintRoute::Legacy(target) if target == path
+        ));
+    }
+
     #[test]
     fn overlapping_mounts_admit_each_target_once_in_both_modes() {
         use curvine_runtime::runtime::AsyncRuntime;

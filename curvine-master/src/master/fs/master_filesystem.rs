@@ -11476,6 +11476,48 @@ mod tests {
     }
 
     #[test]
+    fn read_through_probe_mount_aba_and_missing_target() {
+        let fs = test_fs("probe-mount-aba");
+        let target = "/cache/object";
+        let stage = "/cache/stage";
+        let id = fs.create(stage, true).unwrap().id;
+        fs.complete_file(stage, Some(id), 0, vec![], "", false, None)
+            .unwrap();
+        let mut mount = local_mount(std::path::Path::new("/source"), "/cache", 9);
+        mount.block_size = Some(1 << 20);
+        let old = mount.load_hint_fingerprint().unwrap();
+        fs.fs_dir()
+            .write()
+            .unprotected_store_mount(mount.clone())
+            .unwrap();
+        assert!(matches!(
+            fs.get_block_locations(target),
+            Err(FsError::FileNotFound(_))
+        ));
+        // A queued writer may outlive both a delete on a missing cache
+        // target and an intervening generation of the mount.
+        assert!(fs.delete(target, false).is_err());
+        {
+            let mut dir = fs.fs_dir.write();
+            dir.unprotected_unmount(9).unwrap();
+            let mut changed = mount.clone();
+            changed.block_size = Some(2 << 20);
+            assert_ne!(changed.load_hint_fingerprint().unwrap(), old);
+            dir.unprotected_store_mount(changed).unwrap();
+            dir.unprotected_unmount(9).unwrap();
+            dir.unprotected_store_mount(mount).unwrap();
+            let current = dir.get_mount_point(9).unwrap().unwrap();
+            assert_eq!(current.load_hint_fingerprint().unwrap(), old);
+        }
+        assert!(matches!(
+            fs.get_block_locations(target),
+            Err(FsError::FileNotFound(_))
+        ));
+        assert!(fs.rename(stage, target, RenameFlags::NO_REPLACE).unwrap());
+        assert_eq!(fs.file_status(target).unwrap().id, id);
+    }
+
+    #[test]
     fn mount_root_cannot_be_deleted_through_the_filesystem() {
         let fs = test_fs("mount-root-delete");
         fs.create("/mnt/data", true).unwrap();
