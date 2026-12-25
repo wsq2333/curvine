@@ -59,3 +59,4 @@ pub type SyncFsDir = ArcRwLock<FsDir>;
 pub type SyncWorkerManager = ArcRwLock<WorkerManager>;
 pub type SyncSessionMap = ArcRwLock<fs::state::SessionMap>;
 pub use mount::MountManager;
+pub mod read_through;
