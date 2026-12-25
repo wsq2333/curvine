@@ -2476,6 +2476,29 @@ mod tests {
         fs
     }
 
+    // A session name in the heartbeat body is not proof of the calling
+    // transport peer. A read-through grant needs an independent identity.
+    #[test]
+    fn read_through_probe_heartbeat_name_is_not_an_identity_proof() {
+        let _serial = crate::master::Master::metric_test_serial();
+        let fs = client_heartbeat_fs(&Utils::rand_str(6));
+        let first = client_heartbeat_req("probe");
+        let mut another = client_heartbeat_req("probe");
+        another.client.hostname = "different-host".into();
+        another.pid = Some(777);
+        assert!(
+            MasterHandler::process_client_heartbeat(&fs, first, 1000)
+                .unwrap()
+                .new_session
+        );
+        let renewed = MasterHandler::process_client_heartbeat(&fs, another, 2000).unwrap();
+        assert!(!renewed.new_session);
+        assert_eq!(
+            fs.session_map.read().get("probe").unwrap().last_heartbeat,
+            2000
+        );
+    }
+
     #[test]
     fn process_client_heartbeat_registers_then_renews_session() {
         // Publishes the process-global session gauge (heartbeats reach

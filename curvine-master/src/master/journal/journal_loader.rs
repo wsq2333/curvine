@@ -1561,6 +1561,65 @@ mod tests {
     }
 
     #[test]
+    fn read_through_probe_complete_and_rename_checkpoints() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("probe-publish", false);
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let stage = "/cache/stage";
+        let target = "/cache/object";
+        loader.apply_entry(replay_mkdir("/cache", 9001))?;
+        let mut file = crate::master::meta::inode::InodeFile::new(9002, 20);
+        file.parent_id = 9001;
+        file.reopen("writer");
+        loader.apply_entry(JournalEntry::CreateFile(CreateFileEntry {
+            op_id: 42,
+            rpc_id: 0,
+            path: stage.into(),
+            file: file.clone(),
+        }))?;
+        file.complete(0, &[], "writer", false)?;
+        loader.apply_entry(JournalEntry::CompleteFile(CompleteFileEntry {
+            op_id: 43,
+            rpc_id: 0,
+            path: stage.into(),
+            file,
+            commit_blocks: vec![],
+        }))?;
+        // Materialize both crash cuts and reopen each checkpoint independently.
+        let checkpoint = |index, name: &str| -> FsResult<()> {
+            let mut db = conf.db_conf();
+            {
+                let dir = loader.fs_dir.read();
+                db.data_dir = dir.store.create_checkpoint(index, 9002)?;
+            }
+            let store = crate::master::meta::store::RocksInodeStore::new(db, false)?;
+            let inode = store.get_inode(9002)?.unwrap();
+            assert_eq!(inode.name(), name);
+            assert!(inode.as_file_ref()?.is_complete());
+            assert_eq!(store.get_child_ids(9001, None)?.count(), 1);
+            Ok(())
+        };
+        checkpoint(1, "stage")?;
+        let publish = JournalEntry::Rename(RenameEntry {
+            op_id: 44,
+            rpc_id: 0,
+            src: stage.into(),
+            dst: target.into(),
+            mtime: 50,
+            flags: RenameFlags::NO_REPLACE.bits(),
+            src_inode_id: 0,
+            dst_inode_id: 0,
+        });
+        loader.apply_entry(publish.clone())?;
+        loader.apply_entry(publish)?;
+        checkpoint(2, "object")?;
+        drop(loader);
+        js.shutdown();
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn replay_create_missing_ancestors_leaves_no_namespace_mutation() -> FsResult<()> {
         let (conf, root) = ignore_reply_error_conf("missing-create-parent", false);
         let js = JournalSystem::from_conf(&conf)?;

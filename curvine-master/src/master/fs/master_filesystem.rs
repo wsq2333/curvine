@@ -5061,6 +5061,64 @@ mod tests {
         assert!(matches!(err, FsError::NameTooLong(_)), "got {err:?}");
     }
 
+    // Characterize the primitives available to a future read-through writer.
+    // Ordinary files are deliberately used here: no protected staging API yet.
+    #[test]
+    fn read_through_probe_concurrent_publish_preserves_winner() {
+        let fs = test_fs("probe-race");
+        let paths = ["/cache/stage-a", "/cache/stage-b"];
+        let ids = paths.map(|path| {
+            let id = fs.create(path, true).unwrap().id;
+            fs.complete_file(path, Some(id), 0, vec![], "", false, None)
+                .unwrap();
+            id
+        });
+        assert!(!fs.exists("/cache/final").unwrap());
+        assert_eq!(fs.list_status("/cache").unwrap().len(), 2);
+        let start = std::sync::Barrier::new(2);
+        let publish = |src: &str| {
+            start.wait();
+            fs.rename(src, "/cache/final", RenameFlags::NO_REPLACE)
+        };
+        let results = std::thread::scope(|scope| {
+            let a = scope.spawn(|| publish(paths[0]));
+            let b = publish(paths[1]);
+            [a.join().unwrap(), b]
+        });
+        let winner = results.iter().position(|r| matches!(r, Ok(true))).unwrap();
+        let loser = 1 - winner;
+        assert!(results[loser].is_err());
+        assert_eq!(fs.file_status("/cache/final").unwrap().id, ids[winner]);
+        assert!(!fs.exists(paths[winner]).unwrap());
+        assert_eq!(fs.file_status(paths[loser]).unwrap().id, ids[loser]);
+        // A missing reply is not a reason to delete the successful target.
+        assert!(fs
+            .rename(paths[winner], "/cache/final", RenameFlags::NO_REPLACE)
+            .is_err());
+        fs.delete(paths[loser], false).unwrap();
+        assert_eq!(fs.file_status("/cache/final").unwrap().id, ids[winner]);
+    }
+
+    #[test]
+    fn read_through_probe_no_replace_does_not_fence_a_late_writer() {
+        let fs = test_fs("probe-aba");
+        let stage = "/cache/stage";
+        let target = "/cache/object";
+        let id = fs.create(stage, true).unwrap().id;
+        fs.complete_file(stage, Some(id), 0, vec![], "", false, None)
+            .unwrap();
+        fs.create(target, false).unwrap();
+        assert!(fs.rename(stage, target, RenameFlags::NO_REPLACE).is_err());
+        fs.delete(target, false).unwrap();
+        // A newly elected term is serving. Plain rename carries neither
+        // the originating term nor the deletion generation.
+        let term = fs.master_monitor.term() + 1;
+        fs.master_monitor.set_term_for_test(term);
+        fs.master_monitor.set_applied_term_for_test(term);
+        assert!(fs.rename(stage, target, RenameFlags::NO_REPLACE).unwrap());
+        assert_eq!(fs.file_status(target).unwrap().id, id);
+    }
+
     #[test]
     fn namespace_writes_enforce_path_byte_and_depth_limits() {
         let fs = test_fs_with_conf("path-limits", |conf| {
