@@ -96,11 +96,15 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
         "seek",
         "deny",
         "stall",
+        "idle",
+        "cancel",
+        "full",
         "bad-version",
         "close",
         "short",
         "eof",
     ] {
+        let occupied = (case == "full").then(|| worker.try_enter(4).unwrap());
         let (c, mut s) = pair().await;
         let budget = EndpointBudget::new(worker.clone(), 1, 4).unwrap();
         let upstream = fs.open_ufs(&path).await.unwrap();
@@ -126,11 +130,19 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
             serve_one(
                 &mut s,
                 &budget,
-                Duration::from_secs(1),
+                if case == "idle" {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(1)
+                },
                 Duration::from_secs(2),
                 |_| async move {
+                    assert_ne!(case, "full", "must reject before touching UFS");
                     if case == "deny" {
                         return Err(Outcome::RtDenied);
+                    }
+                    if case == "cancel" {
+                        std::future::pending::<()>().await;
                     }
                     if case == "stall" {
                         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -166,6 +178,32 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
         let mut r = ReadThroughReader::new(direct, plan(policy(&uri)), async move { Ok(ch) });
         match case {
             "deny" | "bad-version" | "short" => assert!(r.fuse_read(0, 4).await.is_err()),
+            "cancel" => {
+                let result =
+                    tokio::time::timeout(Duration::from_millis(30), r.fuse_read(0, 4)).await;
+                assert!(result.is_err());
+                assert!(r.fuse_read(0, 4).await.is_err());
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+                assert_eq!(worker.load().sessions, 0);
+                assert_eq!(worker.load().bytes, 0);
+                continue;
+            }
+            "idle" => {
+                assert_eq!(r.fuse_read(0, 2).await.unwrap()[0].as_slice(), b"ab");
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !task.is_finished() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(worker.load().sessions, 0);
+                let chunks = r.fuse_read(2, 10).await.unwrap();
+                let data: Vec<_> = chunks.iter().flat_map(|v| v.as_slice()).copied().collect();
+                assert_eq!(data, b"cdefghijkl");
+                assert_eq!(r.proxy_bytes(), 4);
+            }
             "seek" | "close" => {
                 assert_eq!(r.fuse_read(0, 2).await.unwrap()[0].as_slice(), b"ab");
                 if case == "seek" {
@@ -179,7 +217,7 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
                 assert_eq!(
                     r.proxy_bytes(),
                     match case {
-                        "stall" => 0,
+                        "stall" | "full" => 0,
                         "disconnect" => 4,
                         _ => 12,
                     }
@@ -188,11 +226,12 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
         }
         r.complete().await.unwrap();
         drop(r);
+        drop(occupied);
         let result = tokio::time::timeout(Duration::from_secs(3), task)
             .await
             .unwrap()
             .unwrap();
-        if matches!(case, "close" | "eof" | "short" | "deny") {
+        if matches!(case, "close" | "eof" | "short" | "deny" | "full") {
             result.unwrap()
         }
         assert_eq!(worker.load().sessions, 0);
