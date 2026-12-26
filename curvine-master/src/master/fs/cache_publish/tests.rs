@@ -27,7 +27,7 @@ fn setup_on(fs: MasterFilesystem) -> (MasterFilesystem, EligibleMount) {
         cv_path: "/cache".into(),
         ufs_path: "s3://bucket/root".into(),
         provider: Some(Provider::Opendal),
-        block_size: Some(1 << 20),
+        block_size: Some(16 << 20),
         replicas: Some(1),
         auto_cache: true,
         ..Default::default()
@@ -47,6 +47,9 @@ fn setup_on(fs: MasterFilesystem) -> (MasterFilesystem, EligibleMount) {
 }
 
 fn claim(fs: &MasterFilesystem, mount: &EligibleMount, id: u64) -> Attempt {
+    claim_size(fs, mount, id, 42)
+}
+fn claim_size(fs: &MasterFilesystem, mount: &EligibleMount, id: u64, len: i64) -> Attempt {
     let generation = fs.fill_generation().unwrap();
     let term = fs.master_monitor.term();
     let v = ReadView {
@@ -56,7 +59,7 @@ fn claim(fs: &MasterFilesystem, mount: &EligibleMount, id: u64) -> Attempt {
         principal: Some("test"),
         target: "/cache/object",
         version: "\"v1\"",
-        length: 42,
+        length: len,
         cached: false,
         worker: 1,
         session: "s",
@@ -194,20 +197,9 @@ fn worker(fs: &MasterFilesystem) {
 }
 fn allocate(fs: &MasterFilesystem, a: &Attempt) -> Receipt {
     fs.begin_stage(a).unwrap();
-    let mut d = fs.fs_dir.write();
-    let src = d.stage_path(a).unwrap();
-    let b = fs
-        .allocate_block(
-            &mut d,
-            src.path(),
-            src.get_last_inode().unwrap(),
-            ClientAddress::default(),
-            vec![],
-            vec![],
-            0,
-        )
-        .unwrap();
-    let receipt = Receipt {
+    let b = fs.allocate_stage_block(a).unwrap();
+    assert_eq!(fs.allocate_stage_block(a).unwrap().id, b.id);
+    Receipt {
         block: b.id,
         storage: b.storage_type,
         worker: a.worker,
@@ -218,9 +210,7 @@ fn allocate(fs: &MasterFilesystem, a: &Attempt) -> Receipt {
         closed: true,
         etag: a.object.etag().into(),
         ufs_mtime: 123,
-    };
-    d.trial().unwrap().current.as_mut().unwrap().block = Some(b);
-    receipt
+    }
 }
 #[test]
 fn read_through_seal_rejects_short_stale_or_unfinished_receipts() {
@@ -423,4 +413,123 @@ fn read_through_reopens_every_nonempty_log_cut() {
         }
         std::fs::remove_dir_all(root).unwrap();
     });
+}
+
+const MIB: i64 = 1 << 20;
+fn balance(fs: &MasterFilesystem) -> i64 {
+    fs.worker_manager
+        .read()
+        .get_worker(1)
+        .unwrap()
+        .scheduled_bytes
+}
+
+#[test]
+fn read_through_credits_are_block_scoped_and_delete_requires_a_match() {
+    for consumed in [0, 10, 16] {
+        let (fs, m) = setup();
+        worker(&fs);
+        let a = claim_size(&fs, &m, 1, MIB);
+        let r = allocate(&fs, &a);
+        assert_eq!(balance(&fs), 16 * MIB);
+        {
+            let mut wm = fs.worker_manager.write();
+            let w = wm.worker_map.workers.get_mut(&1).unwrap();
+            let before = w.available;
+            w.available -= consumed * MIB;
+            w.reclaim_scheduled_from_heartbeat(before);
+        }
+        let mut opts = CreateFileOpts::with_create(false);
+        opts.block_size = 16 * MIB;
+        opts.replicas = 1;
+        fs.create_with_opts("/unrelated", opts, OpenFlags::new_create())
+            .unwrap();
+        let other = fs
+            .add_block(
+                "/unrelated",
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(balance(&fs), (32 - consumed) * MIB);
+        for _ in 0..2 {
+            fs.seal_stage(&a, r.clone()).unwrap()
+        }
+        let after = if consumed == 16 { 16 * MIB } else { 17 * MIB };
+        assert_eq!(balance(&fs), after);
+        fs.worker_manager.write().deleted_block(1, r.block);
+        assert_eq!(balance(&fs), after);
+        fs.abort_stage(&a).unwrap();
+        drop(a);
+        assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
+        fs.worker_manager.write().deleted_block(1, other.id);
+        assert_eq!(balance(&fs), after);
+        for _ in 0..2 {
+            fs.worker_manager.write().deleted_block(1, r.block);
+        }
+        assert_eq!(balance(&fs), 16 * MIB);
+        assert_eq!(
+            fs.worker_manager
+                .read()
+                .get_worker(1)
+                .unwrap()
+                .scheduled_blocks[&other.id]
+                .1,
+            16 * MIB
+        );
+    }
+}
+
+#[test]
+fn read_through_abort_full_or_unsealed_never_refunds_before_delete() {
+    for seal in [true, false] {
+        let (fs, m) = setup();
+        worker(&fs);
+        let a = claim_size(&fs, &m, 1, m.block_size());
+        let r = allocate(&fs, &a);
+        if seal {
+            fs.seal_stage(&a, r.clone()).unwrap()
+        }
+        assert!(fs.abort_stage(&a).unwrap());
+        assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().waiting, 1);
+        drop(a);
+        assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().removed, 1);
+        assert_eq!(balance(&fs), m.block_size());
+        fs.worker_manager.write().deleted_block(1, r.block);
+        assert_eq!(balance(&fs), 0);
+    }
+}
+
+#[test]
+fn read_through_allocation_does_not_transfer_to_a_new_session() {
+    let (fs, m) = setup();
+    worker(&fs);
+    let a = claim(&fs, &m, 1);
+    fs.begin_stage(&a).unwrap();
+    fs.worker_manager
+        .write()
+        .worker_map
+        .workers
+        .get_mut(&1)
+        .unwrap()
+        .available = 1;
+    assert!(fs.allocate_stage_block(&a).is_err());
+    assert_eq!(balance(&fs), 0);
+    drop(a);
+    let a = claim(&fs, &m, 2);
+    fs.begin_stage(&a).unwrap();
+    worker(&fs);
+    fs.worker_manager
+        .write()
+        .worker_map
+        .workers
+        .get_mut(&1)
+        .unwrap()
+        .worker_session_id = "new".into();
+    assert!(fs.allocate_stage_block(&a).is_err());
+    assert_eq!(balance(&fs), 0);
 }

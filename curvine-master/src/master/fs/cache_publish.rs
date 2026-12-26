@@ -256,6 +256,17 @@ impl FsDir {
         }
         Ok(())
     }
+    pub(super) fn allocating_stage(&self, path: &str, id: i64) -> bool {
+        self.fills
+            .as_ref()
+            .and_then(|t| t.current.as_ref())
+            .is_some_and(|s| s.path == path && s.inode == id)
+    }
+    pub(super) fn halt_fill(&mut self) {
+        if let Some(t) = self.fills.as_mut() {
+            t.halted = true;
+        }
+    }
     pub(super) fn reject_fill_write(&self, path: &str) -> FsResult<()> {
         if self
             .fills
@@ -597,6 +608,7 @@ impl MasterFilesystem {
             block_len: r.contiguous,
             locations: vec![BlockLocation::new(r.worker, r.storage)],
         };
+        let settlement = WorkerManager::settle_snapshot(std::slice::from_ref(&commit));
         d.complete_file(
             src.path(),
             &mut n,
@@ -607,12 +619,22 @@ impl MasterFilesystem {
             Some(attrs),
             None,
         )?;
-        let epoch = self.fill_epoch(&d)?;
-        let t = d.trial()?;
-        t.current.as_mut().ok_or_else(stale)?.sealed = Some(r);
-        t.attempts
-            .advance(Instant::now(), epoch, a, Phase::Sealed)
-            .map_err(|_| stale())
+        drop(wm);
+        let result = (|| {
+            let epoch = self.fill_epoch(&d)?;
+            let t = d.trial()?;
+            t.current.as_mut().ok_or_else(stale)?.sealed = Some(r);
+            t.attempts
+                .advance(Instant::now(), epoch, a, Phase::Sealed)
+                .map_err(|_| stale())
+        })();
+        drop(d);
+        // The block is already closed, even if leadership changed before publication.
+        let mut wm = self.worker_manager.write();
+        if live(&wm, a).is_ok() {
+            wm.settle_committed_blocks(&settlement);
+        }
+        result
     }
 
     pub fn publish_stage(&self, a: &Attempt) -> FsResult<Publication> {
@@ -694,8 +716,68 @@ impl MasterFilesystem {
             .expect_fill(src.path(), target.path(), epoch.term);
         // No public rename: both lookups, the final fence and the batch share one guard.
         if d.rename(&src, &target, RenameFlags::NO_REPLACE).is_err() {
-            d.trial()?.halted = true;
+            d.halt_fill();
         }
         Ok(Unknown)
+    }
+}
+
+impl MasterFilesystem {
+    pub fn allocate_stage_block(&self, a: &Attempt) -> FsResult<LocatedBlock> {
+        let mut d = self.fs_dir.write();
+        if self.check_attempt(&mut d, a)? != Phase::Writing {
+            return Err(stale());
+        }
+        let src = d.stage_path(a)?;
+        let inode = src.get_last_inode().ok_or_else(stale)?;
+        let f = inode.as_file_ref()?;
+        {
+            let wm = self.worker_manager.read();
+            live(&wm, a)?;
+            if wm.worker_map.workers.len() != 1
+                || f.storage_policy.storage_type == StorageType::SpdkDisk
+            {
+                return Err(stale());
+            }
+        }
+        if let Some(b) = &d.trial()?.current.as_ref().ok_or_else(stale)?.block {
+            if f.block_ids() != [b.id] {
+                return Err(stale());
+            }
+            return Ok(b.clone());
+        }
+        // Never allocate a second block on an ambiguous previous write.
+        if !f.blocks.is_empty() || f.is_complete() {
+            return Err(stale());
+        }
+        let b = match self.allocate_block(
+            &mut d,
+            src.path(),
+            inode,
+            ClientAddress::default(),
+            vec![],
+            vec![],
+            0,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                if let Ok(t) = d.trial() {
+                    t.attempts.abort(a);
+                }
+                return Err(e);
+            }
+        };
+        let wm = self.worker_manager.read();
+        if b.has_spdk
+            || b.locs.len() != 1
+            || b.locs[0].worker_id != a.worker
+            || live(&wm, a).is_err()
+            || self.check_attempt(&mut d, a).is_err()
+        {
+            d.trial()?.attempts.abort(a);
+            return Err(stale());
+        }
+        d.trial()?.current.as_mut().ok_or_else(stale)?.block = Some(b.clone());
+        Ok(b)
     }
 }

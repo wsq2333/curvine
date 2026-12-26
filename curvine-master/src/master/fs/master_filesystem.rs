@@ -2324,6 +2324,8 @@ impl MasterFilesystem {
             self.invalidate_cache_completion(file);
         }
         let block_size = file.block_size as i64;
+        #[cfg(feature = "read-through-poc")]
+        let staging = fs_dir.allocating_stage(path, file.id).then_some(file.id);
         let choose_workers = self.choose_worker_for_file(file, client_addr, exclude_workers)?;
         let has_spdk = {
             let wm = self.worker_manager.read();
@@ -2334,6 +2336,27 @@ impl MasterFilesystem {
             match fs_dir.acquire_new_block(path, inode, commit_blocks, &choose_workers, file_len) {
                 Ok(block) => block,
                 Err(e) => {
+                    #[cfg(feature = "read-through-poc")]
+                    if let Some(id) = staging {
+                        // AddBlock may already have committed locally when enqueue fails.
+                        // A missing proof cannot authorize an anonymous refund.
+                        match fs_dir.store.get_inode(id, None) {
+                            Ok(Some(InodeView::File(f))) if f.blocks.is_empty() => (),
+                            stored => {
+                                if let Ok(Some(InodeView::File(f))) = stored {
+                                    if let [b] = f.blocks.as_slice() {
+                                        self.worker_manager.write().bind_scheduled_blocks(
+                                            &choose_workers,
+                                            b.id,
+                                            block_size,
+                                        );
+                                    }
+                                }
+                                fs_dir.halt_fill();
+                                return Err(e);
+                            }
+                        }
+                    }
                     self.worker_manager
                         .write()
                         .unschedule_chosen_workers(&choose_workers, block_size);
