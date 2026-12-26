@@ -103,6 +103,7 @@ fn plan(mount: EligibleMount, target: &str, length: i64, etag: &str) -> ReadPlan
         mount,
         generation: 1,
         peer_supported: true,
+        principal_id: Some("test".into()),
         probes: ProbeGate::new(16),
         acquire_timeout: Duration::from_secs(1),
     }
@@ -127,6 +128,33 @@ async fn send_first_frame(peer: &mut RpcFrame) {
     peer.send(msg).await.unwrap();
 }
 
+#[test]
+fn read_through_probe_key_tracks_plan_scope() {
+    let mut p = plan(policy("s3://bucket"), "/cache/file", 8, FIXTURE);
+    let gate = p.probes.clone();
+    let now = std::time::Instant::now();
+    let _held = gate.try_start(p.probe_key().unwrap(), now).unwrap();
+    let available = |plan: &ReadPlan| gate.try_start(plan.probe_key().unwrap(), now).is_some();
+    assert!(!available(&p));
+    p.principal_id = Some("another".into());
+    assert!(available(&p));
+    p.principal_id = Some("test".into());
+    p.object = ReadObject::resolve(&p.mount, 2, "/cache/file", 8, FIXTURE).unwrap();
+    assert!(available(&p));
+    assert!(available(&plan(
+        policy("s3://other"),
+        "/cache/file",
+        8,
+        FIXTURE
+    )));
+    assert!(available(&plan(
+        policy("s3://bucket"),
+        "/cache/other",
+        8,
+        FIXTURE
+    )));
+}
+
 #[tokio::test]
 async fn read_through_cancel_releases_probe_with_reader_still_alive() {
     use curvine_rpc::{handler::Frame, message::RequestStatus};
@@ -140,7 +168,7 @@ async fn read_through_cancel_releases_probe_with_reader_still_alive() {
         let mut p = plan(mount.clone(), "/cache/file", 8, FIXTURE);
         let gate = ProbeGate::new(1);
         p.probes = gate.clone();
-        let key = p.object.target().to_owned();
+        let key = p.probe_key().unwrap();
         let start = || gate.try_start(key.clone(), std::time::Instant::now());
         let (c, mut peer) = worker_pair().await;
         let ch = ReadChannel::new(
@@ -279,7 +307,7 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
         let direct = fs.open("/cache/file").await.unwrap();
         let p = plan(policy(&uri), "/cache/file", 12, FIXTURE);
         let gate = p.probes.clone();
-        let key = p.object.target().to_owned();
+        let key = p.probe_key().unwrap();
         let ch = ReadChannel::new(
             c,
             fixture_grant(p.object.clone()),

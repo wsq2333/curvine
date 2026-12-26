@@ -728,6 +728,7 @@ impl Bench {
                     object: direct.object(&target).unwrap(),
                     generation: 1,
                     peer_supported: true,
+                    principal_id: Some("test".into()),
                     probes: self.probes.clone(),
                     acquire_timeout: TIMEOUT,
                 };

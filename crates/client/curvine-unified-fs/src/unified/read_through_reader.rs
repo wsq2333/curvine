@@ -15,7 +15,7 @@
 //! Explicit reader construction only. UnifiedFileSystem::open is unchanged.
 //! Requires a pinned, immutable, non-reused object and independent direct access.
 use crate::{
-    read_probe::{Probe, ProbeGate},
+    read_probe::{Probe, ProbeGate, ProbeKey},
     read_through_source::{source_failure, BoundReader},
 };
 use curvine_client_core::block::read_through::{ReadChannel, ReadFailure};
@@ -35,14 +35,22 @@ pub struct ReadPlan {
     pub object: ReadObject,
     pub generation: u64,
     pub peer_supported: bool,
+    /// Stable, scoped identifier from the trusted local caller, never a ticket.
+    pub principal_id: Option<String>,
     pub probes: Arc<ProbeGate>,
     pub acquire_timeout: Duration,
+}
+
+impl ReadPlan {
+    pub fn probe_key(&self) -> Option<ProbeKey> {
+        ProbeKey::new(&self.object, self.principal_id.as_deref()?)
+    }
 }
 
 pub struct ReadThroughReader<F> {
     direct: BoundReader,
     plan: ReadPlan,
-    acquire: Option<F>,
+    acquire: Option<(ProbeKey, F)>,
     probe: Option<Probe>,
     channel: Option<ReadChannel>,
     pos: i64,
@@ -55,19 +63,23 @@ pub struct ReadThroughReader<F> {
 impl<F> ReadThroughReader<F> {
     /// The acquisition future must be lazy and bound to this mounted source.
     pub fn new(direct: BoundReader, plan: ReadPlan, acquire: F) -> Self {
-        let failure = if direct.origin().1 != plan.generation
+        let key = if direct.origin().1 != plan.generation
             || plan.object.generation() != plan.generation
         {
-            Some(ReadFailure::Stale)
+            Err(ReadFailure::Stale)
         } else if !plan.object.matches(&plan.mount, plan.generation, &direct) {
-            Some(ReadFailure::Invalid)
+            Err(ReadFailure::Invalid)
         } else {
-            None
+            plan.probe_key().ok_or(ReadFailure::Denied)
+        };
+        let (acquire, failure) = match key {
+            Ok(key) => (Some((key, acquire)), None),
+            Err(reason) => (None, Some(reason)),
         };
         Self {
             direct,
             plan,
-            acquire: Some(acquire),
+            acquire,
             probe: None,
             channel: None,
             pos: 0,
@@ -148,14 +160,11 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
         // Only an idle reader between frames may retain a probe. Dropping
         // this future must release it even if the reader stays alive.
         let mut probe = self.probe.take();
-        if let Some(acquire) = self.acquire.take() {
+        if let Some((key, acquire)) = self.acquire.take() {
             let p = &self.plan;
             if p.mount.route(self.len(), self.pos, p.peer_supported) != Route::Proxy {
                 self.bypass();
-            } else if let Some(permit) = p
-                .probes
-                .try_start(p.object.target().to_owned(), Instant::now())
-            {
+            } else if let Some(permit) = p.probes.try_start(key, Instant::now()) {
                 probe = Some(permit);
                 // An interrupted authorization must never turn into a silent
                 // bypass on the next read.
@@ -277,9 +286,21 @@ mod tests {
             object: ReadObject::resolve(&mount, 1, "/data/a", 6, "\"fixture\"").unwrap(),
             generation: 1,
             peer_supported: true,
+            principal_id: Some("test".into()),
             probes: ProbeGate::new(1),
             acquire_timeout: Duration::from_millis(10),
         };
+        for principal_id in [None, Some(String::new()), Some("  ".into())] {
+            let mut p = plan();
+            p.principal_id = principal_id;
+            let mut rejected =
+                ReadThroughReader::new(fs.open("/data/a").await.unwrap(), p, async {
+                    panic!("missing principal must not acquire")
+                });
+            assert!(rejected.fuse_read(0, 1).await.is_err());
+            assert!(rejected.fuse_read(1, 1).await.is_err());
+            assert_eq!(rejected.failure(), Some(ReadFailure::Denied));
+        }
         let mut r = ReadThroughReader::new(fs.open("/data/a").await.unwrap(), plan(), async {
             panic!("nonzero read must bypass")
         });
