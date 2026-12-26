@@ -15,7 +15,7 @@
 //! One Open and a sequence of pull requests on an exclusive connection.
 //! The caller must discard the connection after any error/cancellation.
 use super::EndpointBudget;
-use curvine_config::read_through::{EligibleMount, PinnedReader, ReadObject};
+use curvine_config::read_through::{EligibleMount, PinnedReader, PinnedSource, ReadObject};
 use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{Reader, RpcCode};
 use curvine_io::DataSlice;
@@ -37,6 +37,24 @@ pub struct Authorized<R, G> {
 }
 
 impl<R: PinnedReader, G> Authorized<R, G> {
+    /// Check the actual factory before HEAD, then check the returned reader
+    /// again. Dropping the lease on either failure releases this claim.
+    pub async fn open(
+        source: &impl PinnedSource<Reader = R>,
+        object: ReadObject,
+        lease: G,
+    ) -> Result<Self, Outcome> {
+        let (mount, generation) = source.origin();
+        if object.generation() != generation {
+            return Err(Outcome::RtStale);
+        }
+        if !object.matches_mount(mount) {
+            return Err(Outcome::RtDenied);
+        }
+        let reader = source.open(object.target()).await.map_err(source_failure)?;
+        Self::bind(mount, generation, object, reader, lease)
+    }
+
     pub fn bind(
         mount: &EligibleMount,
         generation: u64,
@@ -44,6 +62,9 @@ impl<R: PinnedReader, G> Authorized<R, G> {
         reader: R,
         lease: G,
     ) -> Result<Self, Outcome> {
+        if object.generation() != generation || reader.origin().1 != generation {
+            return Err(Outcome::RtStale);
+        }
         if !object.matches(mount, generation, &reader) {
             return Err(Outcome::RtDenied);
         }

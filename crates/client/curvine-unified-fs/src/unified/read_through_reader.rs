@@ -16,7 +16,7 @@
 //! Requires a pinned, immutable, non-reused object and independent direct access.
 use crate::{
     read_probe::{Probe, ProbeGate},
-    UfsReader,
+    read_through_source::{source_failure, BoundReader},
 };
 use curvine_client_core::block::read_through::{ReadChannel, ReadFailure};
 use curvine_config::read_through::{EligibleMount, PinnedReader, ReadObject, Route};
@@ -30,20 +30,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-impl PinnedReader for UfsReader {
-    fn opened_etag(&self) -> Option<&str> {
-        match self {
-            #[cfg(feature = "opendal")]
-            Self::Opendal(r) => r.pinned_etag(),
-            // Only the immutable local fixture has a synthetic identity.
-            #[cfg(any(test, feature = "test-util"))]
-            Self::Local(_) => Some("\"fixture\""),
-            #[allow(unreachable_patterns)]
-            _ => None,
-        }
-    }
-}
-
 pub struct ReadPlan {
     pub mount: EligibleMount,
     pub object: ReadObject,
@@ -54,7 +40,7 @@ pub struct ReadPlan {
 }
 
 pub struct ReadThroughReader<F> {
-    direct: UfsReader,
+    direct: BoundReader,
     plan: ReadPlan,
     acquire: Option<F>,
     probe: Option<Probe>,
@@ -68,8 +54,16 @@ pub struct ReadThroughReader<F> {
 
 impl<F> ReadThroughReader<F> {
     /// The acquisition future must be lazy and bound to this mounted source.
-    pub fn new(direct: UfsReader, plan: ReadPlan, acquire: F) -> Self {
-        let failed = !plan.object.matches(&plan.mount, plan.generation, &direct);
+    pub fn new(direct: BoundReader, plan: ReadPlan, acquire: F) -> Self {
+        let failure = if direct.origin().1 != plan.generation
+            || plan.object.generation() != plan.generation
+        {
+            Some(ReadFailure::Stale)
+        } else if !plan.object.matches(&plan.mount, plan.generation, &direct) {
+            Some(ReadFailure::Invalid)
+        } else {
+            None
+        };
         Self {
             direct,
             plan,
@@ -78,7 +72,7 @@ impl<F> ReadThroughReader<F> {
             channel: None,
             pos: 0,
             chunk: DataSlice::Empty,
-            failure: failed.then_some(ReadFailure::Invalid),
+            failure,
             direct_only: false,
             served: 0,
         }
@@ -198,13 +192,7 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
         self.failure = Some(ReadFailure::SourceError);
         self.direct.seek(self.pos).await?;
         let chunk = self.direct.async_read(None).await.inspect_err(|err| {
-            self.failure = Some(match err {
-                FsError::Expired(_) | FsError::FileNotFound(_) => ReadFailure::SourceChanged,
-                FsError::IO(e) if e.source.kind() == std::io::ErrorKind::PermissionDenied => {
-                    ReadFailure::Denied
-                }
-                _ => ReadFailure::SourceError,
-            });
+            self.failure = Some(source_failure(err));
         })?;
         if chunk.is_empty() && self.pos < self.len() {
             return Err(FsError::common("short direct read"));
@@ -246,7 +234,8 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::UfsFileSystem;
+    use crate::read_through_source::ReadThroughSource;
+    use curvine_config::read_through::PinnedSource;
     use curvine_config::{read_through::ReadPolicy, MasterConf};
     use curvine_model::{MountInfo, Provider};
     #[tokio::test]
@@ -254,8 +243,6 @@ mod tests {
         let dir = std::env::temp_dir().join(curvine_runtime::common::Utils::uuid());
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("a"), b"abcdef").unwrap();
-        let path = Path::new(format!("file://{}/a", dir.display())).unwrap();
-        let fs = UfsFileSystem::new(&path, Default::default(), None).unwrap();
         let mount = ReadPolicy {
             enabled: true,
             immutable: true,
@@ -275,6 +262,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        let fs = ReadThroughSource::new(mount.clone(), 1).unwrap();
         let plan = || ReadPlan {
             mount: mount.clone(),
             object: ReadObject::resolve(&mount, 1, "/data/a", 6, "\"fixture\"").unwrap(),
@@ -283,15 +271,15 @@ mod tests {
             probes: ProbeGate::new(1),
             acquire_timeout: Duration::from_millis(10),
         };
-        let mut r = ReadThroughReader::new(fs.open_ufs(&path).await.unwrap(), plan(), async {
+        let mut r = ReadThroughReader::new(fs.open("/data/a").await.unwrap(), plan(), async {
             panic!("nonzero read must bypass")
         });
         assert_eq!(r.fuse_read(2, 3).await.unwrap()[0].as_slice(), b"cde");
-        let mut busy = ReadThroughReader::new(fs.open_ufs(&path).await.unwrap(), plan(), async {
+        let mut busy = ReadThroughReader::new(fs.open("/data/a").await.unwrap(), plan(), async {
             Err(ReadFailure::Busy)
         });
         assert_eq!(busy.read_as_string().await.unwrap(), "abcdef");
-        let mut denied = ReadThroughReader::new(fs.open_ufs(&path).await.unwrap(), plan(), async {
+        let mut denied = ReadThroughReader::new(fs.open("/data/a").await.unwrap(), plan(), async {
             Err(ReadFailure::Denied)
         });
         assert!(denied.fuse_read(0, 2).await.is_err());

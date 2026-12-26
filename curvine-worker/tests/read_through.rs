@@ -16,7 +16,7 @@ use curvine_client_core::block::read_through::{
     GrantedRead, ReadChannel, ReadFailure, WorkerConnection,
 };
 use curvine_config::{
-    read_through::{EligibleMount, ReadObject, ReadPolicy},
+    read_through::{EligibleMount, PinnedSource, ReadObject, ReadPolicy},
     MasterConf,
 };
 use curvine_fs_api::{Path, Reader};
@@ -26,6 +26,7 @@ use curvine_rpc::handler::RpcFrame;
 use curvine_unified_fs::{
     read_probe::ProbeGate,
     read_through_reader::{ReadPlan, ReadThroughReader},
+    read_through_source::ReadThroughSource,
     UfsFileSystem,
 };
 use curvine_worker::read_through::{
@@ -115,8 +116,7 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
     let file = root.join("file");
     std::fs::write(&file, b"abcdefghijkl").unwrap();
     let uri = format!("file://{}", root.display());
-    let path = Path::new(format!("{uri}/file")).unwrap();
-    let fs = UfsFileSystem::new(&path, Default::default(), None).unwrap();
+    let fs = ReadThroughSource::new(policy(&uri), 1).unwrap();
     let worker = Arc::new(ReadBudget::new(1, 4).unwrap());
     for case in [
         "hit",
@@ -137,7 +137,7 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
         let occupied = (case == "full").then(|| worker.try_enter(4).unwrap());
         let (c, mut s) = worker_pair().await;
         let budget = EndpointBudget::new(worker.clone(), 1, 4).unwrap();
-        let upstream = fs.open_ufs(&path).await.unwrap();
+        let upstream = fs.open("/cache/file").await.unwrap();
         let mount = policy(&uri);
         let task = tokio::spawn(async move {
             if case == "disconnect" {
@@ -195,7 +195,7 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
             )
             .await
         });
-        let direct = fs.open_ufs(&path).await.unwrap();
+        let direct = fs.open("/cache/file").await.unwrap();
         let p = plan(policy(&uri), "/cache/file", 12, FIXTURE);
         let ch = ReadChannel::new(
             c,

@@ -48,6 +48,7 @@ struct Counts {
     head: AtomicUsize,
     get: AtomicUsize,
     conditioned: AtomicUsize,
+    offset: AtomicUsize,
     replaced: std::sync::atomic::AtomicBool,
 }
 
@@ -120,6 +121,7 @@ async fn source(
                     format!("bytes {}-{}/{N}", bounds.start, bounds.end - 1),
                 );
             }
+            counts.offset.store(bounds.start, Relaxed);
             let shift = idx % 251;
             response
                 .header("content-length", bounds.len())
@@ -135,31 +137,32 @@ async fn source(
     )
 }
 
-async fn pinned(fs: &UfsFileSystem, path: &Path) -> curvine_unified_fs::UfsReader {
-    try_pinned(fs, path).await.unwrap()
+fn mounted(url: &str) -> EligibleMount {
+    let mut info = policy(ROOT).info().clone();
+    info.properties = properties(url);
+    eligible(info)
 }
-
-async fn try_pinned(
-    fs: &UfsFileSystem,
-    path: &Path,
-) -> Result<curvine_unified_fs::UfsReader, Outcome> {
-    let UfsFileSystem::Opendal(fs) = fs else {
-        return Err(Outcome::RtDenied);
-    };
-    fs.open_read_through(path)
-        .await
-        .map(curvine_unified_fs::UfsReader::Opendal)
-        .map_err(curvine_worker::read_through::stream::source_failure)
+fn eligible(info: MountInfo) -> EligibleMount {
+    ReadPolicy {
+        enabled: true,
+        immutable: true,
+        direct_ufs: true,
+    }
+    .validate(&info, &MasterConf::default())
+    .unwrap()
+    .unwrap()
+}
+fn proxy(url: &str) -> ReadThroughSource {
+    ReadThroughSource::new(mounted(url), 1).unwrap()
 }
 
 #[tokio::test]
 async fn read_through_rejects_replaced_object_on_stream_and_resume() {
     let counts = Arc::new(Counts::default());
     let (url, http) = source(0, counts.clone(), Bytes::from(vec![0; N + 251])).await;
-    let fs = ufs(&url);
-    let path = Path::new(format!("{ROOT}/9999")).unwrap();
+    let fs = proxy(&url);
     for pos in [0, 4096] {
-        let mut r = pinned(&fs, &path).await;
+        let mut r = fs.open("/cache/9999").await.unwrap();
         r.seek(pos).await.unwrap();
         assert!(r.async_read(Some(32)).await.is_err());
     }
@@ -188,15 +191,14 @@ fn request(mount: &EligibleMount, target: &str, request_id: u64) -> Request {
 async fn read_through_checks_the_opened_object_on_both_sides() {
     let counts = Arc::new(Counts::default());
     let (url, http) = source(0, counts.clone(), Bytes::from(vec![0; N + 251])).await;
-    let fs = ufs(&url);
-    let mount = policy(ROOT);
+    let fs = proxy(&url);
+    let mount = mounted(&url);
     let target = "/cache/1";
     let p = plan(mount.clone(), target, N as i64, TAG);
-    let path = Path::new(p.object.source()).unwrap();
     for bad in ["", "v1", "W/\"v1\"", "*"] {
         assert!(ReadObject::resolve(&mount, 1, target, N as i64, bad).is_none());
     }
-    let UfsFileSystem::Opendal(op) = &fs else {
+    let UfsFileSystem::Opendal(op) = UfsFileSystem::with_mount(mount.info()).unwrap() else {
         unreachable!()
     };
     assert!(op
@@ -204,10 +206,9 @@ async fn read_through_checks_the_opened_object_on_both_sides() {
         .await
         .is_err());
     assert_eq!(counts.head.load(Relaxed), 0);
-    let other = Path::new(format!("{ROOT}/2")).unwrap();
-    let wrong = pinned(&fs, &other).await;
+    let wrong = fs.open("/cache/2").await.unwrap();
     assert!(Authorized::bind(&mount, 1, p.object.clone(), wrong, ()).is_err());
-    let mut fallback = ReadThroughReader::new(pinned(&fs, &other).await, p, async {
+    let mut fallback = ReadThroughReader::new(fs.open("/cache/2").await.unwrap(), p, async {
         panic!("wrong fallback must not acquire")
     });
     assert!(fallback.fuse_read(0, 1).await.is_err());
@@ -227,7 +228,7 @@ async fn read_through_checks_the_opened_object_on_both_sides() {
         .claim(&mut book.lock().unwrap(), Clock::now(), &ticket)
         .unwrap();
     let lease = Release(book.clone(), ticket);
-    let different = pinned(&fs, &path).await;
+    let different = fs.open(target).await.unwrap();
     assert!(Authorized::bind(&mount, 1, obj, different, lease).is_err());
     assert_eq!(counts.get.load(Relaxed), 0);
     assert!(auth
@@ -248,10 +249,9 @@ async fn read_through_disconnect_resumes_only_the_same_version() {
         let mut data = vec![7; N + 251];
         data[1..13].copy_from_slice(b"abcdefghijkl");
         let (url, http) = source(0, counts.clone(), Bytes::from(data)).await;
-        let fs = ufs(&url);
-        let p = plan(policy(ROOT), "/cache/1", N as i64, TAG);
-        let path = Path::new(p.object.source()).unwrap();
-        let direct = pinned(&fs, &path).await;
+        let fs = proxy(&url);
+        let p = plan(mounted(&url), "/cache/1", N as i64, TAG);
+        let direct = fs.open(p.object.target()).await.unwrap();
         let (c, mut s) = worker_pair().await;
         let task = tokio::spawn(async move {
             let req = s.receive().await.unwrap();
@@ -308,11 +308,11 @@ async fn read_through_disconnect_resumes_only_the_same_version() {
 async fn read_through_bad_reply_and_reconnect_do_not_bypass() {
     let counts = Arc::new(Counts::default());
     let (url, http) = source(0, counts.clone(), Bytes::from(vec![7; N + 251])).await;
-    let fs = ufs(&url);
+    let fs = proxy(&url);
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     for session in ["local", "restarted"] {
-        let p = plan(policy(ROOT), "/cache/1", N as i64, TAG);
-        let direct = pinned(&fs, &Path::new(p.object.source()).unwrap()).await;
+        let p = plan(mounted(&url), "/cache/1", N as i64, TAG);
+        let direct = fs.open(p.object.target()).await.unwrap();
         let (frame, mut peer) = pair_on(&listener).await;
         let conn = WorkerConnection::fixture(frame, &peer, 1, session, 1);
         let grant = fixture_grant(p.object.clone());
@@ -358,18 +358,31 @@ async fn read_through_bad_reply_and_reconnect_do_not_bypass() {
 #[tokio::test]
 async fn read_through_source_errors_are_terminal_over_rpc() {
     for (idx, reason) in [
-        (9998, ReadFailure::Denied),
-        (9999, ReadFailure::SourceChanged),
-        (9997, ReadFailure::SourceError),
+        (9998, Some(ReadFailure::Denied)),
+        (9999, Some(ReadFailure::SourceChanged)),
+        (9997, Some(ReadFailure::SourceError)),
+        (1, Some(ReadFailure::Denied)), // Same URI on a different endpoint.
+        (2, Some(ReadFailure::Stale)),  // Old mount generation.
+        (3, None),                      // Positive control, disconnect after four bytes.
     ] {
         let counts = Arc::new(Counts::default());
-        let (url, http) = source(0, counts.clone(), Bytes::from(vec![7; N + 251])).await;
-        let fs = ufs(&url);
+        let mut data = vec![7; N + 251];
+        data[3..15].copy_from_slice(b"abcdefghijkl");
+        let (url, http) = source(0, counts.clone(), Bytes::from(data)).await;
+        let other = Arc::new(Counts::default());
+        let (other_url, other_http) = source(0, other.clone(), Bytes::from(vec![8; N + 251])).await;
+        let fs = match idx {
+            1 => proxy(&other_url),
+            2 => ReadThroughSource::new(mounted(&url), 0).unwrap(),
+            _ => proxy(&url),
+        };
+        let mount = mounted(&url);
         let target = format!("/cache/{idx}");
-        let mount = policy(ROOT);
-        let p = plan(mount.clone(), &target, N as i64, TAG);
-        let path = Path::new(p.object.source()).unwrap();
-        let direct = pinned(&fs, &path).await;
+        let direct = proxy(&url).open_for(&mount, 1, &target).await.unwrap();
+        let p = ReadPlan {
+            object: direct.object(&target).unwrap(),
+            ..plan(mount.clone(), &target, N as i64, TAG)
+        };
         let worker = Arc::new(ReadBudget::new(1, 4).unwrap());
         let budget = EndpointBudget::new(worker.clone(), 1, 4).unwrap();
         let (c, mut s) = worker_pair().await;
@@ -390,8 +403,7 @@ async fn read_through_source_errors_are_terminal_over_rpc() {
             serve_one(&mut s, &budget, TIMEOUT, TIMEOUT, |ticket| async {
                 let obj = auth.claim(&mut book.lock().unwrap(), Clock::now(), &ticket)?;
                 let lease = Release(book.clone(), ticket);
-                let upstream = try_pinned(&fs, &Path::new(obj.source()).unwrap()).await?;
-                Authorized::bind(&mount, 1, obj, upstream, lease)
+                Authorized::open(&fs, obj, lease).await
             })
             .await
             .unwrap();
@@ -414,21 +426,88 @@ async fn read_through_source_errors_are_terminal_over_rpc() {
             let grant = request_grant(&mut Some(m), req, object).await?;
             ReadChannel::new(c, grant, 4, TIMEOUT, Instant::now() + TIMEOUT)
         });
-        assert!(r.fuse_read(0, 4).await.is_err());
-        assert_eq!(r.failure(), Some(reason), "case {idx}");
-        assert!(r.fuse_read(8, 4).await.is_err());
-        server.await.unwrap();
-        assert_eq!(r.proxy_bytes(), 0);
-        assert_eq!(counts.get.load(Relaxed), 1);
-        assert_eq!(counts.conditioned.load(Relaxed), 1);
+        if let Some(reason) = reason {
+            assert!(r.fuse_read(0, 4).await.is_err());
+            assert_eq!(r.failure(), Some(reason), "case {idx}");
+            assert!(r.fuse_read(8, 4).await.is_err());
+            server.await.unwrap();
+            assert_eq!(r.proxy_bytes(), 0);
+            let wrong_source = idx <= 2;
+            assert_eq!(counts.head.load(Relaxed), if wrong_source { 1 } else { 2 });
+            assert_eq!(counts.get.load(Relaxed), if wrong_source { 0 } else { 1 });
+        } else {
+            assert_eq!(r.fuse_read(0, 4).await.unwrap()[0].as_slice(), b"abcd");
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            assert_eq!(r.fuse_read(4, 8).await.unwrap()[0].as_slice(), b"efghijkl");
+            assert_eq!(r.proxy_bytes(), 4);
+            assert_eq!(counts.offset.load(Relaxed), 4);
+            assert_eq!(counts.head.load(Relaxed), 2);
+            assert_eq!(counts.get.load(Relaxed), 2);
+        }
+        assert_eq!(other.head.load(Relaxed), 0);
+        assert_eq!(other.get.load(Relaxed), 0);
+        assert_eq!(counts.conditioned.load(Relaxed), counts.get.load(Relaxed));
+        other_http.abort();
         assert_eq!(worker.load().sessions, 0);
         assert_eq!(worker.load().bytes, 0);
         http.abort();
     }
 }
 
-fn ufs(url: &str) -> UfsFileSystem {
-    let conf = [
+#[tokio::test]
+async fn read_through_mount_origin_is_not_interchangeable() {
+    let counts = Arc::new(Counts::default());
+    let (url, http) = source(0, counts.clone(), Bytes::from(vec![9; N + 251])).await;
+    let a = mounted(&url);
+    let other_counts = Arc::new(Counts::default());
+    let (other_url, other_http) =
+        source(0, other_counts.clone(), Bytes::from(vec![8; N + 251])).await;
+    let b = proxy(&other_url);
+    let target = "/cache/1";
+    let p = plan(a.clone(), target, N as i64, TAG);
+    // Same URI, ETag, generation, bucket and length, different origin.
+    assert!(matches!(
+        b.open_for(&a, 1, target).await,
+        Err(ReadFailure::Denied)
+    ));
+    assert!(matches!(
+        proxy(&url).open_for(&a, 2, target).await,
+        Err(ReadFailure::Stale)
+    ));
+    assert_eq!(counts.head.load(Relaxed), 0);
+    assert_eq!(other_counts.head.load(Relaxed), 0);
+    let wrong = b.open(target).await.unwrap();
+    assert!(matches!(
+        Authorized::bind(&a, 1, p.object.clone(), wrong, ()),
+        Err(Outcome::RtDenied)
+    ));
+    let mut r = ReadThroughReader::new(b.open(target).await.unwrap(), p, async {
+        panic!("must not send Open")
+    });
+    assert!(r.fuse_read(0, 4).await.is_err());
+    assert_eq!(r.failure(), Some(ReadFailure::Invalid));
+    assert_eq!(other_counts.get.load(Relaxed), 0);
+    let obj = ReadObject::resolve(&a, 1, target, N as i64, TAG).unwrap();
+    let mut root = a.info().clone();
+    root.ufs_path.push_str("/different");
+    let wrong_root = ReadThroughSource::new(eligible(root), 1).unwrap();
+    assert!(matches!(
+        Authorized::open(&wrong_root, obj, ()).await,
+        Err(Outcome::RtDenied)
+    ));
+    assert_eq!(counts.head.load(Relaxed), 0);
+    let mut alias = a.info().clone();
+    let region = alias.properties.remove("s3.region_name").unwrap();
+    alias.properties.insert("s3.region".into(), region);
+    assert!(ReadThroughSource::new(eligible(alias), 1).is_ok());
+    assert!(ReadThroughSource::new(policy(ROOT), 1).is_err());
+    http.abort();
+    other_http.abort();
+}
+
+fn properties(url: &str) -> std::collections::HashMap<String, String> {
+    [
         ("s3.endpoint_url", url),
         ("s3.region_name", "us-east-1"),
         ("s3.force.path.style", "true"),
@@ -436,15 +515,10 @@ fn ufs(url: &str) -> UfsFileSystem {
         ("s3.credentials.secret", "fixture"),
         ("s3.credentials.disable_config_load", "true"),
         ("s3.credentials.disable_ec2_metadata", "true"),
-    ];
-    UfsFileSystem::new(
-        &Path::new(ROOT).unwrap(),
-        conf.into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect(),
-        Some(Provider::Opendal),
-    )
-    .unwrap()
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect()
 }
 
 struct Release(Book, String);
@@ -474,7 +548,8 @@ struct Bench {
     mount: EligibleMount,
     book: Book,
     client: Arc<UfsFileSystem>,
-    worker: Arc<UfsFileSystem>,
+    fallback: ReadThroughSource,
+    worker: ReadThroughSource,
     budget: Arc<EndpointBudget>,
     probes: Arc<ProbeGate>,
     expected: Bytes,
@@ -507,9 +582,7 @@ impl Bench {
                     let object =
                         auth.claim(&mut self.book.lock().unwrap(), Clock::now(), &ticket)?;
                     let lease = Release(self.book.clone(), ticket);
-                    let path = Path::new(object.source()).unwrap();
-                    let reader = try_pinned(&self.worker, &path).await?;
-                    Authorized::bind(&self.mount, 1, object, reader, lease)
+                    Authorized::open(&self.worker, object, lease).await
                 },
             )
             .await
@@ -538,16 +611,21 @@ impl Bench {
             let path = Path::new(format!("{ROOT}/{idx}")).unwrap();
             let expected = &self.expected[idx % 251..idx % 251 + N];
             let start = Clock::now();
-            let mut direct = if mode == 'C' {
-                pinned(&self.client, &path).await
-            } else {
-                self.client.open_ufs(&path).await.unwrap()
-            };
             let first = if mode == 'C' {
-                let mut p = plan(self.mount.clone(), &target, N as i64, TAG);
+                let direct = self
+                    .fallback
+                    .open_for(&self.mount, 1, &target)
+                    .await
+                    .unwrap();
+                let p = ReadPlan {
+                    mount: self.mount.clone(),
+                    object: direct.object(&target).unwrap(),
+                    generation: 1,
+                    peer_supported: true,
+                    probes: self.probes.clone(),
+                    acquire_timeout: TIMEOUT,
+                };
                 let object = p.object.clone();
-                p.probes = self.probes.clone();
-                p.acquire_timeout = TIMEOUT;
                 let control = &mut ctrl;
                 let mount = p.mount.clone();
                 let acquire = async move {
@@ -573,6 +651,7 @@ impl Bench {
                 frame = reader.into_idle().unwrap().into_idle().unwrap();
                 first
             } else {
+                let mut direct = self.client.open_ufs(&path).await.unwrap();
                 if mode == 'B' {
                     hints.async_cache(&Path::new(&target).unwrap()).unwrap();
                     assert!(drain());
@@ -627,8 +706,8 @@ fn read_through_foreground() {
         let head_ms=std::env::var("PROBE_HEAD_MS").map_or(1,|v|v.parse().unwrap());
         let (url,http)=source(head_ms,counts.clone(),data.clone()).await;
         let cap=Arc::new(ReadBudget::new(32,8<<20).unwrap());
-        let base=Bench{mount:policy(ROOT),book:Arc::new(Mutex::new(Grants::new(10000,Duration::from_secs(30)).unwrap())),
-            client:Arc::new(ufs(&url)),worker:Arc::new(ufs(&url)),hints,expected:data,
+        let base=Bench{mount:mounted(&url),book:Arc::new(Mutex::new(Grants::new(10000,Duration::from_secs(30)).unwrap())),
+            client:Arc::new(UfsFileSystem::with_mount(mounted(&url).info()).unwrap()),fallback:proxy(&url),worker:proxy(&url),hints,expected:data,
             budget:Arc::new(EndpointBudget::new(cap.clone(),32,8<<20).unwrap()),probes:ProbeGate::new(64)};
         for (lanes,each) in [(1,36),(8,24),(32,16)]{
             for (round,order) in ["ABC","ABC","BCA","CAB"].iter().enumerate(){

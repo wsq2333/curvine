@@ -454,6 +454,29 @@ pub struct OpendalReader {
 }
 
 impl OpendalFileSystem {
+    /// An ambient endpoint can resolve differently on the client and worker.
+    /// Only the proxy requires the mount itself to identify the storage domain.
+    pub fn validate_read_through_source(
+        path: &Path,
+        conf: &HashMap<String, String>,
+    ) -> FsResult<()> {
+        match path.scheme() {
+            Some("s3" | "s3a") => curvine_ufs_api::S3Conf::validate(conf)
+                .map_err(|_| FsError::invalid_argument("invalid read-through S3 mount")),
+            #[cfg(feature = "opendal-oss")]
+            Some("oss")
+                if conf
+                    .get(OssHdfsConf::USER_ENDPOINT)
+                    .is_some_and(|endpoint| !endpoint.trim().is_empty()) =>
+            {
+                Ok(())
+            }
+            _ => Err(FsError::invalid_argument(
+                "read-through requires an explicit storage domain",
+            )),
+        }
+    }
+
     /// Opt-in only. Every sequential and resumed GET must match the open-time ETag.
     pub async fn open_read_through(&self, path: &Path) -> FsResult<OpendalReader> {
         // OpenDAL's object key excludes the authority. Never open a key

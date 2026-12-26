@@ -79,6 +79,22 @@ impl ReadPolicy {
 }
 
 impl EligibleMount {
+    pub fn source_path(&self, target: &str) -> Option<curvine_fs_api::Path> {
+        let m = self.info();
+        let prefix = m.cv_path.trim_end_matches('/');
+        let relative = target.strip_prefix(prefix)?.strip_prefix('/')?;
+        if relative.split('/').any(|s| matches!(s, "" | "." | ".."))
+            || relative.contains(['%', '?', '#', '\\', '\0'])
+        {
+            return None;
+        }
+        let path = curvine_fs_api::Path::new(target).ok()?;
+        if path.full_path() != target {
+            return None;
+        }
+        m.get_ufs_path(&path).ok()
+    }
+
     pub fn info(&self) -> &MountInfo {
         &self.mount
     }
@@ -115,8 +131,18 @@ pub struct ReadObject {
     etag: String,
 }
 
-/// Pin obtained from the actual open, never copied from the grant.
+/// Opens only through the storage client created from this mount snapshot.
+pub trait PinnedSource {
+    type Reader: PinnedReader;
+    fn origin(&self) -> (&EligibleMount, u64);
+    fn open(
+        &self,
+        target: &str,
+    ) -> impl std::future::Future<Output = curvine_error::FsResult<Self::Reader>>;
+}
+
 pub trait PinnedReader: curvine_fs_api::Reader {
+    fn origin(&self) -> (&EligibleMount, u64);
     fn opened_etag(&self) -> Option<&str>;
 }
 
@@ -129,11 +155,7 @@ impl ReadObject {
         etag: &str,
     ) -> Option<Self> {
         let m = mount.info();
-        let prefix = m.cv_path.trim_end_matches('/');
-        let relative = target.strip_prefix(prefix)?.strip_prefix('/')?;
-        if relative.split('/').any(|s| matches!(s, "" | "." | ".."))
-            || relative.contains(['%', '?', '#', '\\', '\0'])
-            || mount.route(length, 0, true) != Route::Proxy
+        if mount.route(length, 0, true) != Route::Proxy
             || !(3..=1024).contains(&etag.len())
             || !etag.starts_with('"')
             || !etag.ends_with('"')
@@ -143,11 +165,7 @@ impl ReadObject {
         {
             return None;
         }
-        let path = curvine_fs_api::Path::new(target).ok()?;
-        if path.full_path() != target {
-            return None;
-        }
-        let source = m.get_ufs_path(&path).ok()?.clone_uri();
+        let source = mount.source_path(target)?.clone_uri();
         Some(Self {
             target: target.into(),
             source,
@@ -157,6 +175,10 @@ impl ReadObject {
             length,
             etag: etag.into(),
         })
+    }
+
+    pub fn matches_mount(&self, mount: &EligibleMount) -> bool {
+        self.mount_id == mount.info().mount_id && self.fingerprint == mount.fingerprint()
     }
 
     pub fn target(&self) -> &str {
@@ -187,9 +209,11 @@ impl ReadObject {
         generation: u64,
         reader: &impl PinnedReader,
     ) -> bool {
-        self.mount_id == mount.info().mount_id
-            && self.fingerprint == mount.fingerprint()
+        let (opened, epoch) = reader.origin();
+        self.matches_mount(mount)
+            && self.matches_mount(opened)
             && self.generation == generation
+            && epoch == generation
             && reader.path().full_path() == self.source
             && reader.len() == self.length
             && reader.pos() == 0

@@ -550,3 +550,4 @@ mod path_type_tests {
 }
 pub mod read_probe;
 pub mod read_through_reader;
+pub mod read_through_source;
