@@ -1504,6 +1504,49 @@ impl AppStorage for JournalLoader {
 
 #[cfg(all(test, feature = "read-through-poc"))]
 impl JournalLoader {
+    // Test-only, isolated replay. A queued mutation is not a committed prefix.
+    // Refuse a compacted prefix unless the destination has its verified base.
+    pub(crate) fn replay_fill_from(
+        &self,
+        source: &Self,
+        writer: &Arc<JournalWriter>,
+    ) -> CommonResult<()> {
+        if !Arc::ptr_eq(writer, &source.fill_writer)
+            || self.ignore_reply_error
+            || source.ignore_reply_error
+            || self.log_store.hard_state().commit != 0
+            || self.fsm_state_snapshot()?.applied.index != 0
+        {
+            return err_box!("expected an empty strict replay destination");
+        }
+        let hard = source.log_store.hard_state();
+        let entries = source
+            .log_store
+            .scan_entries(1, hard.commit.checked_add(1).ok_or("invalid commit index")?)?;
+        self.ensure_contiguous_replay(1, &entries)?;
+        if entries.last().map(|e| e.index) != Some(hard.commit) {
+            return err_box!("incomplete committed prefix");
+        }
+        self.log_store.append(&entries)?;
+        self.log_store.set_hard_state(&hard)?;
+        for e in entries {
+            self.apply0(false, false, &e)?
+        }
+        if source.log_store.hard_state().commit != hard.commit {
+            return err_box!("old endpoint advanced during replay");
+        }
+        self.check_fill_replay()
+    }
+    pub(crate) fn check_fill_replay(&self) -> CommonResult<()> {
+        let committed = self.log_store.hard_state().commit;
+        if self.ignore_reply_error
+            || committed == 0
+            || self.fsm_state_snapshot()?.applied.index != committed
+        {
+            return err_box!("unverified cache recovery prefix");
+        }
+        Ok(())
+    }
     pub(crate) fn apply_fill_batch(
         &self,
         index: u64,

@@ -22,12 +22,24 @@ use curvine_config::read_through::EligibleMount;
 use curvine_proto::AcquireReadThroughRequest;
 use std::time::Instant;
 
+#[cfg(test)]
+#[path = "cache_publish/recovery.rs"]
+mod recovery;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrialState {
+    Running,
+    Halted,
+    #[cfg(test)]
+    Reconciling,
+}
+
 pub(crate) struct Trial {
     mount: EligibleMount,
     attempts: Attempts,
     staging: String,
     root_id: Option<i64>,
-    halted: bool,
+    state: TrialState,
     deletion: Option<PendingDelete>,
     ttl_ms: i64,
     current: Option<Stage>,
@@ -63,7 +75,29 @@ impl FsDir {
         }
     }
     fn trial(&mut self) -> FsResult<&mut Trial> {
-        if self.fills.as_ref().is_some_and(|t| t.halted) {
+        let t = self.cleanup_trial()?;
+        if t.state != TrialState::Running {
+            return Err(stale());
+        }
+        Ok(t)
+    }
+
+    fn check_fill_deadline(&mut self, now: Instant) {
+        if self.fills.as_ref().is_some_and(|t| {
+            self.journal_writer
+                .fill_overdue(now, Duration::from_millis(t.ttl_ms as u64))
+        }) {
+            self.halt_fill();
+        }
+    }
+
+    fn cleanup_trial(&mut self) -> FsResult<&mut Trial> {
+        self.check_fill_deadline(Instant::now());
+        if self
+            .fills
+            .as_ref()
+            .is_some_and(|t| t.state == TrialState::Halted)
+        {
             return Err(stale());
         }
         self.fills
@@ -97,6 +131,16 @@ impl MasterFilesystem {
         generation: u64,
         ttl: Duration,
     ) -> FsResult<()> {
+        self.install_fill_trial(mount, generation, ttl, TrialState::Running)
+    }
+    #[cfg(test)]
+    fn install_fill_trial(
+        &self,
+        mount: EligibleMount,
+        generation: u64,
+        ttl: Duration,
+        state: TrialState,
+    ) -> FsResult<()> {
         let mut d = self.fs_dir.write();
         let epoch = self.fill_epoch(&d)?;
         let root = &mount.info().cv_path;
@@ -122,7 +166,7 @@ impl MasterFilesystem {
             attempts,
             staging,
             root_id,
-            halted: false,
+            state,
             deletion: None,
             ttl_ms: i64::try_from(ttl.as_millis()).map_err(|_| stale())?,
             current: None,
@@ -270,7 +314,8 @@ impl FsDir {
     }
     pub(super) fn halt_fill(&mut self) {
         if let Some(t) = self.fills.as_mut() {
-            t.halted = true;
+            t.revoke();
+            t.state = TrialState::Halted;
         }
     }
     pub(super) fn reject_fill_write(&self, path: &str) -> FsResult<()> {
@@ -336,6 +381,7 @@ impl MasterFilesystem {
         let t = d.trial()?;
         let root = t.staging.clone();
         let expected = t.root_id;
+        t.current = None;
         let now = LocalTime::mills() as i64;
         let deadline = now.saturating_add(t.ttl_ms);
         let mut opts = CreateFileOpts::with_create(false);
@@ -357,7 +403,7 @@ impl MasterFilesystem {
         if expected.is_none() && !parent.is_full() {
             let mut dir = MkdirOpts::with_create(false);
             dir.x_attr.insert(MARK.into(), b"root-v1".to_vec());
-            parent = d.mkdir(parent, dir)?;
+            parent = d.mkdir(parent, dir).inspect_err(|_| d.halt_fill())?;
         }
         let p = parent.get_last_inode().ok_or_else(stale)?;
         if !p.is_stage_root() || expected.is_some_and(|id| p.id() != id) {
@@ -392,7 +438,8 @@ impl MasterFilesystem {
             .advance(Instant::now(), epoch, a, Phase::Writing)
             .map_err(|_| stale())?;
         let inode = d
-            .create_file(inp, opts)?
+            .create_file(inp, opts)
+            .inspect_err(|_| d.halt_fill())?
             .get_last_inode()
             .ok_or_else(stale)?
             .id();
@@ -429,7 +476,7 @@ impl MasterFilesystem {
         let mut outcome = Sweep::default();
         let mut d = self.fs_dir.write();
         let epoch = self.fill_epoch(&d)?;
-        let t = d.trial()?;
+        let t = d.cleanup_trial()?;
         if epoch != t.attempts.epoch {
             return Err(stale());
         }
@@ -517,7 +564,7 @@ impl MasterFilesystem {
                 break;
             }
             // Preserve the identity even if the store mutates before returning an error.
-            d.trial()?.deletion = Some(PendingDelete {
+            d.cleanup_trial()?.deletion = Some(PendingDelete {
                 epoch,
                 inode: id,
                 path: path.clone(),
@@ -527,7 +574,7 @@ impl MasterFilesystem {
             });
             let at = LocalTime::mills() as i64;
             let result = d.unprotected_delete(&inp, at).and_then(|del| {
-                let p = d.trial()?.deletion.as_mut().ok_or_else(stale)?;
+                let p = d.cleanup_trial()?.deletion.as_mut().ok_or_else(stale)?;
                 if del.blocks.keys().any(|id| !p.saved.blocks.contains_key(id)) {
                     return Err(stale());
                 }
@@ -575,14 +622,18 @@ impl MasterFilesystem {
             }
             if !p.dispatched {
                 wm.remove_blocks(&p.saved);
-                d.trial()?.deletion.as_mut().ok_or_else(stale)?.dispatched = true;
+                d.cleanup_trial()?
+                    .deletion
+                    .as_mut()
+                    .ok_or_else(stale)?
+                    .dispatched = true;
                 return Ok(result);
             }
             if wm.block_map.deletion_pending(*worker, *block) {
                 return Ok(result);
             }
         }
-        d.trial()?.deletion = None;
+        d.cleanup_trial()?.deletion = None;
         result.waiting = 0;
         result.removed = 1;
         Ok(result)
@@ -729,7 +780,8 @@ impl MasterFilesystem {
             false,
             Some(attrs),
             None,
-        )?;
+        )
+        .inspect_err(|_| d.halt_fill())?;
         drop(wm);
         let result = (|| {
             let epoch = self.fill_epoch(&d)?;
@@ -767,7 +819,8 @@ impl MasterFilesystem {
     fn publish_stage_locked(&self, d: &mut FsDir, a: &Attempt) -> FsResult<Publication> {
         use Publication::*;
         if d.fills.as_ref().is_some_and(|t| {
-            t.halted && t.current.as_ref().is_some_and(|s| s.marker.attempt == a.id)
+            t.state == TrialState::Halted
+                && t.current.as_ref().is_some_and(|s| s.marker.attempt == a.id)
         }) {
             return Ok(Unknown);
         }

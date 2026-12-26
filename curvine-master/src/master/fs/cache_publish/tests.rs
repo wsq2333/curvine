@@ -847,6 +847,10 @@ fn logged() -> (TrialLog, MasterFilesystem, EligibleMount) {
     fs.master_monitor.set_term_for_test(7);
     fs.master_monitor.set_applied_term_for_test(7);
     let (fs, m) = setup_on(fs);
+    {
+        let d = fs.fs_dir.read();
+        d.journal_writer.log_mount(&d, m.info().clone()).unwrap();
+    }
     (TrialLog { js, dir, index: 0 }, fs, m)
 }
 impl TrialLog {
@@ -854,7 +858,7 @@ impl TrialLog {
         self.index += 1;
         self.js
             .journal_loader()
-            .apply_fill_batch(self.index, 7, true, ops)
+            .apply_fill_batch(self.index, self.js.master_monitor().term(), true, ops)
             .unwrap();
     }
     fn apply(&mut self, fs: &MasterFilesystem) {
@@ -993,4 +997,279 @@ fn read_through_disabled_log_and_replaced_worker_never_dispatch() {
         .block_map
         .deletion_pending(1, r.block));
     assert_eq!(balance(&fs), m.block_size());
+}
+
+fn fresh_log() -> TrialLog {
+    let (conf, dir) = JournalLoader::trial_conf("trial-recovery", false);
+    let js = JournalSystem::from_conf(&conf).unwrap();
+    let fs = js.fs();
+    fs.master_monitor.set_role_for_test(RoleState::Leader);
+    fs.master_monitor.set_term_for_test(8);
+    fs.master_monitor.set_applied_term_for_test(8);
+    TrialLog { js, dir, index: 1 }
+}
+
+fn disk_conf(root: &std::path::Path) -> curvine_config::ClusterConf {
+    let mut conf = curvine_config::ClusterConf::format();
+    conf.worker.dir_reserved = "0".into();
+    conf.worker.data_dir = vec![format!("[SSD:64MB]{}", root.join("worker").display())];
+    conf.worker.free_ratio = 0.0;
+    conf
+}
+
+fn write_disk(disk: &mut VfsDataset, block: &ExtendedBlock) -> StorageType {
+    let writing = disk.open_block(block).unwrap();
+    let (_, dir) = disk.layout_for(&writing).unwrap();
+    let path = FileLayout::block_path(&dir, &writing).unwrap();
+    std::fs::write(&path, vec![13u8; block.len as usize]).unwrap();
+    std::fs::File::open(path).unwrap().sync_all().unwrap();
+    let closed = disk.finalize_block(block).unwrap();
+    assert_eq!(closed.len(), block.len);
+    closed.storage_type()
+}
+
+#[test]
+fn read_through_recovery_replays_then_reopens_admission() {
+    for (delete, committed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut source, fs, m) = logged();
+        worker(&fs);
+        let a = claim(&fs, &m, 1);
+        let mut r = allocate(&fs, &a);
+        let mut block = fs.allocate_stage_block(&a).unwrap().block;
+        block.len = 42;
+        let mut conf = disk_conf(&source.dir);
+        {
+            let mut disk = VfsDataset::from_conf("trial-recovery", &conf).unwrap();
+            r.storage = write_disk(&mut disk, &block);
+        }
+        conf.format_worker = false;
+        let mut disk = VfsDataset::from_conf("trial-recovery", &conf).unwrap();
+        fs.seal_stage(&a, r.clone()).unwrap();
+        let journal = fs.fs_dir.read().journal_writer.clone();
+        *journal.cut.lock() = Some(committed);
+        if delete {
+            drop(a);
+            assert!(fs.sweep_at(None, 1, i64::MAX).is_err());
+        } else {
+            assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Unknown);
+            assert!(fs.retire_fill_trial(1, "s").is_err());
+            drop(a);
+        }
+        assert!(fs.fill_generation().is_err());
+        let mut fresh = fresh_log();
+        let retired = fs.retire_fill_trial(1, "s").unwrap();
+        source.apply(&fs);
+        let mut rec = retired
+            .recover_fill_trial(&fresh.js, &source.js.journal_loader())
+            .unwrap();
+        assert!(rec.fs.fill_generation().is_err());
+        assert!(rec.reconcile(&disk, i64::MAX).is_err());
+        worker(&rec.fs);
+        if committed && !delete {
+            assert_eq!(
+                rec.reconcile(&disk, i64::MAX).unwrap(),
+                Publication::Published
+            );
+            let meta = disk.get_readable_block(r.block).unwrap();
+            let (_, dir) = disk.layout_for(meta).unwrap();
+            assert_eq!(
+                std::fs::read(FileLayout::block_path(&dir, meta).unwrap()).unwrap(),
+                vec![13u8; 42]
+            );
+            assert_eq!(rec.fs.file_status("/cache/object").unwrap().len, 42);
+        } else {
+            assert_eq!(
+                rec.reconcile(&disk, i64::MAX).unwrap(),
+                Publication::Unknown
+            );
+            fresh.apply(&rec.fs);
+            if !committed {
+                assert_eq!(
+                    rec.reconcile(&disk, i64::MAX).unwrap(),
+                    Publication::Unknown
+                );
+            }
+            assert!(rec
+                .fs
+                .worker_manager
+                .read()
+                .block_map
+                .deletion_pending(1, r.block));
+            disk.remove_block(&block).unwrap();
+            report_stage(&rec.fs, r.block, false, BlockReportStatus::Deleted);
+            if !committed {
+                assert_eq!(
+                    rec.reconcile(&disk, i64::MAX).unwrap(),
+                    Publication::Unknown
+                );
+            }
+            assert_eq!(rec.reconcile(&disk, i64::MAX).unwrap(), Publication::Stale);
+            assert!(!rec.fs.exists("/cache/object").unwrap());
+        }
+        assert_eq!(balance(&rec.fs), 0);
+        let epoch = rec.fs.fill_generation().unwrap();
+        assert!(epoch > 1);
+        assert!(rec.reconcile(&disk, i64::MAX).is_ok());
+        assert_eq!(rec.fs.fill_generation().unwrap(), epoch);
+        if !rec.fs.exists("/cache/object").unwrap() {
+            let next = claim(&rec.fs, &m, 2);
+            let mut next_r = allocate(&rec.fs, &next);
+            let mut b = rec.fs.allocate_stage_block(&next).unwrap().block;
+            b.len = 42;
+            next_r.storage = write_disk(&mut disk, &b);
+            rec.fs.seal_stage(&next, next_r).unwrap();
+            assert_eq!(rec.fs.publish_stage(&next).unwrap(), Publication::Unknown);
+            fresh.apply(&rec.fs);
+            assert_eq!(rec.fs.publish_stage(&next).unwrap(), Publication::Published);
+        }
+    }
+}
+
+#[test]
+fn read_through_recovery_fences_interrupted_metadata_and_stale_sessions() {
+    for after in [false, true] {
+        for op in ["mkdir", "create", "allocate", "complete"] {
+            let (mut source, fs, m) = logged();
+            worker(&fs);
+            let journal = fs.fs_dir.read().journal_writer.clone();
+            if op == "create" {
+                let bootstrap = claim(&fs, &m, 100);
+                fs.begin_stage(&bootstrap).unwrap();
+                drop(bootstrap);
+            }
+            let a = claim(&fs, &m, 1);
+            match op {
+                "mkdir" | "create" => {
+                    *journal.cut.lock() = Some(after);
+                    assert!(fs.begin_stage(&a).is_err());
+                }
+                "allocate" => {
+                    fs.begin_stage(&a).unwrap();
+                    *journal.cut.lock() = Some(after);
+                    assert!(fs.allocate_stage_block(&a).is_err());
+                }
+                _ => {
+                    let r = allocate(&fs, &a);
+                    *journal.cut.lock() = Some(after);
+                    assert!(fs.seal_stage(&a, r).is_err());
+                }
+            }
+            assert!(fs.fill_generation().is_err());
+            drop(a);
+            let retired = fs.retire_fill_trial(1, "s").unwrap();
+            source.apply(&fs);
+            let mut fresh = fresh_log();
+            let mut rec = retired
+                .recover_fill_trial(&fresh.js, &source.js.journal_loader())
+                .unwrap();
+            let disk = VfsDataset::from_conf("empty", &disk_conf(&source.dir)).unwrap();
+            worker(&rec.fs);
+            rec.fs
+                .worker_manager
+                .write()
+                .worker_map
+                .workers
+                .get_mut(&1)
+                .unwrap()
+                .worker_session_id = "late".into();
+            assert!(rec.reconcile(&disk, i64::MAX).is_err());
+            assert!(rec.fs.fill_generation().is_err());
+            worker(&rec.fs);
+            for _ in 0..10 {
+                let outcome = rec.reconcile(&disk, i64::MAX).unwrap();
+                if outcome != Publication::Unknown {
+                    break;
+                }
+                fresh.apply(&rec.fs);
+                let pending = rec
+                    .fs
+                    .fs_dir
+                    .read()
+                    .fills
+                    .as_ref()
+                    .unwrap()
+                    .deletion
+                    .as_ref()
+                    .and_then(|p| p.replica.clone().filter(|_| p.dispatched));
+                if let Some((block, _, _)) = pending {
+                    assert!(disk.get_block(block).is_none());
+                    report_stage(&rec.fs, block, false, BlockReportStatus::Deleted);
+                }
+            }
+            assert!(rec.fs.fill_generation().unwrap() > 1);
+            assert!(!rec.fs.exists("/cache/object").unwrap());
+            assert_eq!(balance(&rec.fs), 0);
+            claim(&rec.fs, &m, 2);
+        }
+    }
+}
+
+#[test]
+fn read_through_recovery_ignores_uncommitted_tail_and_fences_old_term() {
+    let (mut source, fs, m) = logged();
+    worker(&fs);
+    let a = claim(&fs, &m, 1);
+    let r = allocate(&fs, &a);
+    fs.seal_stage(&a, r).unwrap();
+    source.apply(&fs);
+    assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Unknown);
+    assert!(fs.exists("/cache/object").unwrap());
+    drop(a);
+    fs.fs_dir
+        .write()
+        .check_fill_deadline(Instant::now() + Duration::from_secs(31));
+    assert!(fs.fill_generation().is_err());
+    let old = fs.retire_fill_trial(1, "s").unwrap();
+    let dst = fresh_log();
+    let mut rec = old
+        .recover_fill_trial(&dst.js, &source.js.journal_loader())
+        .unwrap();
+    assert!(!rec.fs.exists("/cache/object").unwrap());
+    worker(&rec.fs);
+    let disk = VfsDataset::from_conf("lost", &disk_conf(&source.dir)).unwrap();
+    rec.fs.master_monitor.set_term_for_test(9);
+    rec.fs.master_monitor.set_applied_term_for_test(9);
+    assert!(rec.reconcile(&disk, i64::MAX).is_err());
+    assert!(rec.fs.fill_generation().is_err());
+}
+
+#[test]
+fn read_through_recovery_preserves_new_winner() {
+    let (mut source, fs, m) = logged();
+    worker(&fs);
+    let a = claim(&fs, &m, 1);
+    fs.begin_stage(&a).unwrap();
+    let winner = {
+        let mut d = fs.fs_dir.write();
+        let path = raw(&d, a.object.target()).unwrap();
+        d.create_file(path, CreateFileOpts::with_create(false))
+            .unwrap()
+            .get_last_inode()
+            .unwrap()
+            .id()
+    };
+    drop(a);
+    source.apply(&fs);
+    let mut dst = fresh_log();
+    let mut rec = fs
+        .retire_fill_trial(1, "s")
+        .unwrap()
+        .recover_fill_trial(&dst.js, &source.js.journal_loader())
+        .unwrap();
+    worker(&rec.fs);
+    let disk = VfsDataset::from_conf("winner", &disk_conf(&source.dir)).unwrap();
+    assert_eq!(
+        rec.reconcile(&disk, i64::MAX).unwrap(),
+        Publication::Unknown
+    );
+    dst.apply(&rec.fs);
+    assert_eq!(
+        rec.reconcile(&disk, i64::MAX).unwrap(),
+        Publication::Unknown
+    );
+    assert_eq!(
+        rec.reconcile(&disk, i64::MAX).unwrap(),
+        Publication::Conflict
+    );
+    assert_eq!(rec.fs.file_status("/cache/object").unwrap().id, winner);
 }

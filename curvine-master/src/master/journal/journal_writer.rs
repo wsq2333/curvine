@@ -586,6 +586,7 @@ struct PendingFill {
     term: u64,
     op: Option<u64>,
     applied: bool,
+    since: std::time::Instant,
 }
 
 #[cfg(feature = "read-through-poc")]
@@ -605,9 +606,17 @@ impl JournalWriter {
             term,
             op: None,
             applied: false,
+            since: std::time::Instant::now(),
         });
         true
     }
+    pub(crate) fn fill_overdue(&self, now: std::time::Instant, ttl: std::time::Duration) -> bool {
+        self.fill
+            .lock()
+            .as_ref()
+            .is_some_and(|p| !p.applied && now.saturating_duration_since(p.since) >= ttl)
+    }
+
     pub(crate) fn applied_fill(&self, entry: &JournalEntry, term: u64) {
         let (src, dst, op) = match entry {
             JournalEntry::Rename(e) if e.flags == RenameFlags::NO_REPLACE.bits() => {
