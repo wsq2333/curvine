@@ -186,6 +186,17 @@ impl Attempts {
     }
 
     pub fn phase(&mut self, now: Instant, epoch: Epoch, a: &Attempt) -> Result<Phase, Outcome> {
+        if epoch == self.epoch
+            && a.epoch == epoch
+            && self.owns(a)
+            && a.object.generation() == self.generation
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|o| o.phase == Phase::Confirmed)
+        {
+            return Ok(Phase::Confirmed);
+        }
         self.book.expire(now);
         let e = self.book.entries.get(&a.ticket).ok_or(Outcome::RtStale)?;
         if epoch != self.epoch

@@ -27,6 +27,7 @@ pub(crate) struct Trial {
     attempts: Attempts,
     staging: String,
     root_id: Option<i64>,
+    halted: bool,
     ttl_ms: i64,
     current: Option<Stage>,
 }
@@ -59,6 +60,9 @@ impl FsDir {
         }
     }
     fn trial(&mut self) -> FsResult<&mut Trial> {
+        if self.fills.as_ref().is_some_and(|t| t.halted) {
+            return Err(stale());
+        }
         self.fills
             .as_deref_mut()
             .ok_or_else(|| FsError::common("cache fill disabled"))
@@ -115,6 +119,7 @@ impl MasterFilesystem {
             attempts,
             staging,
             root_id,
+            halted: false,
             ttl_ms: i64::try_from(ttl.as_millis()).map_err(|_| stale())?,
             current: None,
         }));
@@ -617,6 +622,11 @@ impl MasterFilesystem {
 
     fn publish_stage_locked(&self, d: &mut FsDir, a: &Attempt) -> FsResult<Publication> {
         use Publication::*;
+        if d.fills.as_ref().is_some_and(|t| {
+            t.halted && t.current.as_ref().is_some_and(|s| s.marker.attempt == a.id)
+        }) {
+            return Ok(Unknown);
+        }
         let Ok(phase) = self.check_attempt(d, a) else {
             return Ok(Stale);
         };
@@ -633,11 +643,32 @@ impl MasterFilesystem {
             return Ok(Stale);
         }
         if let Some(n) = target.get_last_inode() {
-            return Ok(if n.id() != st.inode {
-                Conflict
-            } else {
-                Unknown
-            });
+            if n.id() != st.inode {
+                return Ok(Conflict);
+            }
+            if !matches!(phase, Phase::Publishing | Phase::Confirmed)
+                || st.verify_sealed(d, n.as_ref(), a).is_err()
+            {
+                return Ok(Stale);
+            }
+            let epoch = self.fill_epoch(d)?;
+            if live(&self.worker_manager.read(), a).is_err() {
+                return Ok(Stale);
+            }
+            if phase == Phase::Confirmed {
+                return Ok(AlreadyPublished);
+            }
+            if !d
+                .journal_writer
+                .fill_confirmed(&st.path, a.object.target(), epoch.term)
+            {
+                return Ok(Unknown);
+            }
+            d.trial()?
+                .attempts
+                .advance(Instant::now(), epoch, a, Phase::Confirmed)
+                .map_err(|_| stale())?;
+            return Ok(Published);
         }
         if phase == Phase::Publishing {
             return Ok(Unknown);
@@ -659,9 +690,11 @@ impl MasterFilesystem {
         {
             return Ok(Stale);
         }
+        d.journal_writer
+            .expect_fill(src.path(), target.path(), epoch.term);
         // No public rename: both lookups, the final fence and the batch share one guard.
         if d.rename(&src, &target, RenameFlags::NO_REPLACE).is_err() {
-            d.trial()?.attempts.invalidate();
+            d.trial()?.halted = true;
         }
         Ok(Unknown)
     }

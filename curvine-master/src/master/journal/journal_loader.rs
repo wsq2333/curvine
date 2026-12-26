@@ -56,6 +56,8 @@ const UFS_SNAPSHOT_OWED_BYTES: &str = "snapshot_owed_bytes";
 // Replay the master metadata operation log.
 #[derive(Clone)]
 pub struct JournalLoader {
+    #[cfg(feature = "read-through-poc")]
+    fill_writer: Arc<JournalWriter>,
     node_id: u64,
     fs_dir: SyncFsDir,
     mnt_mgr: Arc<MountManager>,
@@ -162,6 +164,8 @@ impl JournalLoader {
         )?;
         let (sender, receiver) = AsyncChannel::new(conf.writer_channel_size).split();
         let loader = Self {
+            #[cfg(feature = "read-through-poc")]
+            fill_writer: journal_writer,
             node_id: conf.node_id()?,
             fs_dir,
             mnt_mgr,
@@ -357,6 +361,8 @@ impl JournalLoader {
         };
 
         let batch_len = batch.len();
+        #[cfg(feature = "read-through-poc")]
+        let mut fills = Vec::new();
         crate::fault_point! {
             sync,
             name: "master.apply.before_batch",
@@ -373,7 +379,12 @@ impl JournalLoader {
         for (seq, op_entry) in batch.batch.into_iter().enumerate() {
             applied.op_id = op_entry.op_id();
             applied.rpc_id = op_entry.rpc_id();
-
+            #[cfg(feature = "read-through-poc")]
+            if let JournalEntry::Rename(e) = &op_entry {
+                if is_leader && !self.ignore_reply_error && e.src.contains("/.curvine-rt-stage/") {
+                    fills.push(e.clone());
+                }
+            }
             match op_entry {
                 JournalEntry::Snapshot(e) if is_leader && e.node_id == self.node_id => {
                     if seq + 1 != batch_len {
@@ -410,6 +421,10 @@ impl JournalLoader {
             },
         }
         self.set_applied(applied)?;
+        #[cfg(feature = "read-through-poc")]
+        for rename in fills {
+            self.fill_writer.applied_fill(&rename, entry.term);
+        }
         crate::fault_point! {
             sync,
             name: "master.apply.after_batch",
@@ -1482,6 +1497,43 @@ impl AppStorage for JournalLoader {
     }
 }
 
+#[cfg(all(test, feature = "read-through-poc"))]
+impl JournalLoader {
+    pub(crate) fn apply_fill_batch(
+        &self,
+        index: u64,
+        term: u64,
+        local: bool,
+        ops: Vec<JournalEntry>,
+    ) -> CommonResult<()> {
+        let batch = JournalBatch {
+            seq_id: index,
+            batch: ops,
+        };
+        let entry = Entry {
+            index,
+            term,
+            data: batch.encode()?,
+            ..Default::default()
+        };
+        if self.log_store.hard_state().commit < index {
+            self.log_store.append(std::slice::from_ref(&entry))?;
+            self.log_store.set_hard_state(&raft::eraftpb::HardState {
+                term,
+                commit: index,
+                vote: 1,
+            })?;
+        }
+        self.apply0(local, local, &entry)
+    }
+    pub(crate) fn trial_conf(name: &str, ignore: bool) -> (ClusterConf, std::path::PathBuf) {
+        let (mut c, root) = tests::ignore_reply_error_conf(name, ignore);
+        c.journal.enable = true;
+        c.journal.leader_create_snapshot = Some(false);
+        (c, root)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1496,7 +1548,7 @@ mod tests {
     // by a newer-schema leader during a rolling upgrade) is skipped and the
     // apply watermark advances past it; with the flag disabled the replay error
     // is propagated and the watermark must not move.
-    fn ignore_reply_error_conf(
+    pub(super) fn ignore_reply_error_conf(
         name: &str,
         ignore_reply_error: bool,
     ) -> (ClusterConf, std::path::PathBuf) {

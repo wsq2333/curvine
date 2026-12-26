@@ -39,6 +39,10 @@ pub type JournalRecord = (JournalEntry, Option<u64>);
 
 // Write metadata operation logs.
 pub struct JournalWriter {
+    #[cfg(all(test, feature = "read-through-poc"))]
+    pub(crate) cut: parking_lot::Mutex<Option<bool>>,
+    #[cfg(feature = "read-through-poc")]
+    fill: parking_lot::Mutex<Option<PendingFill>>,
     enable: bool,
     node_id: u64,
     sender: BlockingSender<JournalRecord>,
@@ -70,7 +74,11 @@ impl JournalWriter {
         };
 
         Ok(Self {
+            #[cfg(all(test, feature = "read-through-poc"))]
+            cut: parking_lot::Mutex::new(None),
             enable: conf.enable,
+            #[cfg(feature = "read-through-poc")]
+            fill: parking_lot::Mutex::new(None),
             node_id,
             sender,
             metrics,
@@ -94,7 +102,17 @@ impl JournalWriter {
             description: "After the handler mutated metadata, before the entry enters the journal queue",
             context: {"node" => self.node_id as i64, "op_id" => op_id as i64},
         }
+        #[cfg(all(test, feature = "read-through-poc"))]
+        let cut = self.cut.lock().take();
+        #[cfg(all(test, feature = "read-through-poc"))]
+        if cut == Some(false) {
+            return err_box!("injected failure before enqueue");
+        }
         self.sender.send((entry, epoch))?;
+        #[cfg(all(test, feature = "read-through-poc"))]
+        if cut == Some(true) {
+            return err_box!("injected failure after enqueue");
+        }
         self.metrics.journal_queue_len.inc();
         crate::fault_point! {
             sync,
@@ -339,6 +357,14 @@ impl JournalWriter {
             src_inode_id,
             dst_inode_id,
         };
+        #[cfg(feature = "read-through-poc")]
+        if self.enable && entry.src.contains("/.curvine-rt-stage/") {
+            if let Some(p) = self.fill.lock().as_mut() {
+                if p.src == entry.src && p.dst == entry.dst && p.op.is_none() {
+                    p.op = Some(entry.op_id)
+                }
+            }
+        }
         self.send(fs_dir, JournalEntry::Rename(entry))
     }
 
@@ -542,6 +568,47 @@ impl JournalWriter {
             entries.push(v);
         }
         entries
+    }
+}
+
+#[cfg(feature = "read-through-poc")]
+struct PendingFill {
+    src: String,
+    dst: String,
+    term: u64,
+    op: Option<u64>,
+    applied: bool,
+}
+
+#[cfg(feature = "read-through-poc")]
+impl JournalWriter {
+    // Only one isolated writer. Replacing the slot invalidates every old callback.
+    pub(crate) fn expect_fill(&self, src: &str, dst: &str, term: u64) {
+        *self.fill.lock() = self.enable.then(|| PendingFill {
+            src: src.into(),
+            dst: dst.into(),
+            term,
+            op: None,
+            applied: false,
+        });
+    }
+    pub(crate) fn applied_fill(&self, e: &RenameEntry, term: u64) {
+        if let Some(p) = self.fill.lock().as_mut() {
+            if p.op == Some(e.op_id)
+                && p.term == term
+                && p.src == e.src
+                && p.dst == e.dst
+                && e.flags == RenameFlags::NO_REPLACE.bits()
+            {
+                p.applied = true;
+            }
+        }
+    }
+    pub(crate) fn fill_confirmed(&self, src: &str, dst: &str, term: u64) -> bool {
+        self.fill
+            .lock()
+            .as_ref()
+            .is_some_and(|p| p.src == src && p.dst == dst && p.term == term && p.applied)
     }
 }
 

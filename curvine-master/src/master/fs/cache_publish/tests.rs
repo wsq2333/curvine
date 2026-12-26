@@ -18,6 +18,9 @@ use curvine_proto::ReadThroughMiss;
 
 fn setup() -> (MasterFilesystem, EligibleMount) {
     let fs = super::super::tests::test_fs_with_conf("fill", |_| {});
+    setup_on(fs)
+}
+fn setup_on(fs: MasterFilesystem) -> (MasterFilesystem, EligibleMount) {
     fs.mkdir("/cache", true).unwrap();
     let info = MountInfo {
         mount_id: 9,
@@ -298,4 +301,126 @@ fn read_through_no_replace_and_free_before_publish() {
             assert!(!fs.exists(a.object.target()).unwrap());
         }
     }
+}
+
+use crate::master::journal::{JournalEntry, JournalLoader};
+fn journal_case(
+    ignore: bool,
+    verify: impl FnOnce(&MasterFilesystem, &Attempt, &JournalLoader, Vec<JournalEntry>),
+) {
+    Master::init_test_metrics();
+    let (conf, root) = JournalLoader::trial_conf("fill", ignore);
+    {
+        let js = JournalSystem::from_conf(&conf).unwrap();
+        let fs = js.fs();
+        fs.master_monitor.set_role_for_test(RoleState::Leader);
+        fs.master_monitor.set_term_for_test(7);
+        fs.master_monitor.set_applied_term_for_test(7);
+        let (fs, m) = setup_on(fs);
+        worker(&fs);
+        let a = claim(&fs, &m, 1);
+        let r = allocate(&fs, &a);
+        fs.seal_stage(&a, r).unwrap();
+        assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Unknown);
+        let entries = fs.fs_dir.read().take_entries();
+        assert!(matches!(entries.last(), Some(JournalEntry::Rename(_))));
+        verify(&fs, &a, &js.journal_loader(), entries);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn read_through_ack_requires_exact_applied_rename() {
+    for ignore in [true, false] {
+        journal_case(ignore, |fs, a, loader, entries| {
+            let mut other = entries.last().unwrap().clone();
+            if let JournalEntry::Rename(e) = &mut other {
+                e.op_id += 10
+            }
+            loader.apply_fill_batch(1, 7, true, vec![other]).unwrap();
+            assert_eq!(fs.publish_stage(a).unwrap(), Publication::Unknown);
+            loader
+                .apply_fill_batch(2, 7, true, entries.clone())
+                .unwrap();
+            loader.apply_fill_batch(2, 7, true, entries).unwrap();
+            if ignore {
+                assert_eq!(fs.publish_stage(a).unwrap(), Publication::Unknown)
+            } else {
+                assert_eq!(fs.publish_stage(a).unwrap(), Publication::Published);
+                assert_eq!(fs.publish_stage(a).unwrap(), Publication::AlreadyPublished);
+            }
+            assert!(fs.fs_dir.read().take_entries().is_empty());
+        })
+    }
+}
+#[test]
+fn read_through_reopens_every_nonempty_log_cut() {
+    use crate::master::meta::store::RocksInodeStore;
+    journal_case(false, |fs, a, _, entries| {
+        let inode = fs.file_status(a.object.target()).unwrap().id;
+        let (conf, root) = JournalLoader::trial_conf("fill-replay", false);
+        {
+            let recovery = JournalSystem::from_conf(&conf).unwrap();
+            let reader = recovery.fs();
+            let loader = recovery.journal_loader();
+            let mut cuts = Vec::new();
+            for (i, op) in entries.iter().enumerate() {
+                let index = 1 + i as u64;
+                loader
+                    .apply_fill_batch(index, 7, false, vec![op.clone()])
+                    .unwrap();
+                let mut db = conf.db_conf();
+                db.data_dir = reader
+                    .fs_dir
+                    .read()
+                    .store
+                    .create_checkpoint(index, inode)
+                    .unwrap();
+                let store = RocksInodeStore::new(db, false).unwrap();
+                let visible = matches!(op, JournalEntry::Rename(_));
+                assert_eq!(reader.exists(a.object.target()).unwrap(), visible);
+                assert!(!reader.exists(format!("/cache/{STAGING}/{}", a.id)).unwrap());
+                if let Some(n) = store.get_inode(inode).unwrap() {
+                    let f = n.as_file_ref().unwrap();
+                    assert_eq!(n.name(), if visible { "object" } else { &a.id });
+                    assert_eq!(Marker::read(&n).unwrap().attempt, a.id);
+                    if matches!(op, JournalEntry::CreateFile(_)) {
+                        assert!(f.blocks.is_empty());
+                        cuts.push(0)
+                    }
+                    if matches!(op, JournalEntry::AddBlock(_)) {
+                        assert_eq!(f.blocks.len(), 1);
+                        cuts.push(1)
+                    }
+                    if matches!(op, JournalEntry::CompleteFile(_) | JournalEntry::Rename(_)) {
+                        assert!(f.is_complete());
+                        assert_eq!(f.len, 42);
+                        assert_eq!(f.storage_policy.ufs_mtime, 123);
+                        assert_eq!(f.blocks.len(), 1);
+                        assert_eq!(
+                            reader
+                                .fs_dir
+                                .read()
+                                .store
+                                .get_file_locations_with_inline(f)
+                                .unwrap()[&f.block_ids()[0]][0]
+                                .worker_id,
+                            1
+                        );
+                        cuts.push(if visible { 3 } else { 2 });
+                    }
+                }
+            }
+            assert_eq!(cuts, [0, 1, 2, 3]);
+            loader
+                .apply_fill_batch(
+                    entries.len() as u64 + 1,
+                    7,
+                    false,
+                    vec![entries.last().unwrap().clone()],
+                )
+                .unwrap();
+            assert_eq!(reader.file_status(a.object.target()).unwrap().id, inode);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    });
 }

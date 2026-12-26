@@ -2104,11 +2104,7 @@ impl MasterFilesystem {
     ) -> FsResult<InodePtr> {
         match inode_id {
             Some(v) if v > 0 => match fs_dir.store.get_inode(v, None)? {
-                Some(view) => {
-                    #[cfg(feature = "read-through-poc")]
-                    fs_dir.check_stage_id(&view)?;
-                    Ok(InodePtr::from_owned(view))
-                }
+                Some(view) => Ok(InodePtr::from_owned(view)),
                 None => err_ext!(FsError::file_not_found(path).ctx(format!("inode_id={}", v))),
             },
 
