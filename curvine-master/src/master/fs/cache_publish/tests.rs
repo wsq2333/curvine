@@ -164,7 +164,7 @@ fn read_through_never_adopts_a_user_directory() {
 
 #[test]
 fn read_through_sweep_waits_for_exit_and_resumes_after_restart() {
-    let (fs, m) = setup();
+    let (mut log, fs, m) = logged();
     for id in 1..=3 {
         let a = claim(&fs, &m, id);
         fs.begin_stage(&a).unwrap();
@@ -177,9 +177,16 @@ fn read_through_sweep_waits_for_exit_and_resumes_after_restart() {
     fs.enable_fill_trial(m.clone(), 4, Duration::from_secs(5))
         .unwrap();
     let first = fs.sweep_at(None, 1, i64::MAX).unwrap();
-    assert_eq!(first.removed, 1);
+    assert_eq!(first.waiting, 1);
+    log.apply(&fs);
+    assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
     assert!(first.next.is_some());
-    assert_eq!(fs.sweep_at(first.next, 64, i64::MAX).unwrap().removed, 2);
+    let mut cursor = first.next;
+    for _ in 0..2 {
+        cursor = fs.sweep_at(cursor, 64, i64::MAX).unwrap().next;
+        log.apply(&fs);
+        assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
+    }
     assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().removed, 0);
     let a = claim(&fs, &m, 4);
     fs.begin_stage(&a).unwrap();
@@ -503,7 +510,7 @@ fn balance(fs: &MasterFilesystem) -> i64 {
 #[test]
 fn read_through_credits_are_block_scoped_and_delete_requires_a_match() {
     for consumed in [0, 10, 16] {
-        let (fs, m) = setup();
+        let (mut log, fs, m) = logged();
         worker(&fs);
         let a = claim_size(&fs, &m, 1, MIB);
         let r = allocate(&fs, &a);
@@ -541,7 +548,7 @@ fn read_through_credits_are_block_scoped_and_delete_requires_a_match() {
         assert_eq!(balance(&fs), after);
         fs.abort_stage(&a).unwrap();
         drop(a);
-        assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
+        log.dispatch(&fs, r.block);
         fs.worker_manager.write().deleted_block(1, other.id);
         assert_eq!(balance(&fs), after);
         for _ in 0..2 {
@@ -563,7 +570,7 @@ fn read_through_credits_are_block_scoped_and_delete_requires_a_match() {
 #[test]
 fn read_through_abort_full_or_unsealed_never_refunds_before_delete() {
     for seal in [true, false] {
-        let (fs, m) = setup();
+        let (mut log, fs, m) = logged();
         worker(&fs);
         let a = claim_size(&fs, &m, 1, m.block_size());
         let r = allocate(&fs, &a);
@@ -573,7 +580,7 @@ fn read_through_abort_full_or_unsealed_never_refunds_before_delete() {
         assert!(fs.abort_stage(&a).unwrap());
         assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().waiting, 1);
         drop(a);
-        assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().removed, 1);
+        log.dispatch(&fs, r.block);
         assert_eq!(balance(&fs), m.block_size());
         fs.worker_manager.write().deleted_block(1, r.block);
         assert_eq!(balance(&fs), 0);
@@ -723,7 +730,7 @@ fn read_through_add_block_after_store_failure_keeps_bound_credit() {
 #[test]
 fn read_through_free_races_publication_without_resurrection() {
     use std::sync::Barrier;
-    let (fs, m) = setup();
+    let (mut log, fs, m) = logged();
     worker(&fs);
     for i in 1..=30 {
         let a = claim(&fs, &m, i);
@@ -772,8 +779,17 @@ fn read_through_free_races_publication_without_resurrection() {
             }
         });
         drop(a);
-        fs.sweep_at(None, 64, i64::MAX).unwrap();
+        log.apply(&fs);
+        if !fs
+            .worker_manager
+            .read()
+            .block_map
+            .deletion_pending(1, r.block)
+        {
+            log.dispatch(&fs, r.block);
+        }
         fs.worker_manager.write().deleted_block(1, r.block);
+        fs.sweep_at(None, 1, i64::MAX).unwrap();
         assert_eq!(balance(&fs), 0);
     }
 }
@@ -810,4 +826,171 @@ fn read_through_session_mount_and_epoch_fence_sealed_files() {
         assert!(!fs.exists(a.object.target()).unwrap());
         assert_eq!(balance(&fs), 42);
     }
+}
+
+struct TrialLog {
+    js: JournalSystem,
+    dir: std::path::PathBuf,
+    index: u64,
+}
+impl Drop for TrialLog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+fn logged() -> (TrialLog, MasterFilesystem, EligibleMount) {
+    Master::init_test_metrics();
+    let (conf, dir) = JournalLoader::trial_conf("stage-delete", false);
+    let js = JournalSystem::from_conf(&conf).unwrap();
+    let fs = js.fs();
+    fs.master_monitor.set_role_for_test(RoleState::Leader);
+    fs.master_monitor.set_term_for_test(7);
+    fs.master_monitor.set_applied_term_for_test(7);
+    let (fs, m) = setup_on(fs);
+    (TrialLog { js, dir, index: 0 }, fs, m)
+}
+impl TrialLog {
+    fn apply_ops(&mut self, ops: Vec<JournalEntry>) {
+        self.index += 1;
+        self.js
+            .journal_loader()
+            .apply_fill_batch(self.index, 7, true, ops)
+            .unwrap();
+    }
+    fn apply(&mut self, fs: &MasterFilesystem) {
+        let ops = fs.fs_dir.read().take_entries();
+        if !ops.is_empty() {
+            self.apply_ops(ops);
+        }
+    }
+    fn dispatch(&mut self, fs: &MasterFilesystem, block: i64) {
+        assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().waiting, 1);
+        assert!(!fs
+            .worker_manager
+            .read()
+            .block_map
+            .deletion_pending(1, block));
+        self.apply(fs);
+        for _ in 0..2 {
+            assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().waiting, 1);
+            assert!(fs
+                .worker_manager
+                .read()
+                .block_map
+                .deletion_pending(1, block));
+        }
+    }
+}
+
+fn report_stage(
+    fs: &MasterFilesystem,
+    id: i64,
+    full: bool,
+    status: BlockReportStatus,
+) -> BlockReportResult {
+    let blocks = vec![BlockReportInfo::new(id, status, StorageType::Ssd, 42)];
+    fs.block_report(
+        BlockReportList {
+            cluster_id: curvine_config::ClusterConf::default().cluster_id,
+            worker_id: 1,
+            full_report: full,
+            total_len: 1,
+            report_id: if full { 5 } else { 0 },
+            batch_index: full.then_some(0),
+            blocks,
+        },
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn read_through_delete_cuts_do_not_lose_identity_or_credit() {
+    for cut in [None, Some(false), Some(true)] {
+        let (mut log, fs, m) = logged();
+        worker(&fs);
+        let a = claim(&fs, &m, 1);
+        let r = allocate(&fs, &a);
+        fs.seal_stage(&a, r.clone()).unwrap();
+        drop(a);
+        log.apply(&fs);
+        let j = fs.fs_dir.read().journal_writer.clone();
+        *j.cut.lock() = cut;
+        assert_eq!(fs.sweep_at(None, 1, i64::MAX).is_err(), cut.is_some());
+        let ops = j.take_entries();
+        assert_eq!(ops.len(), usize::from(cut != Some(false)));
+        for full in [false, true] {
+            let reply = report_stage(&fs, r.block, full, BlockReportStatus::Finalized);
+            assert!(reply.delete_blocks.is_empty());
+            assert!(reply.restart_full_report);
+            assert_eq!(fs.full_report_completed_round(1), None);
+        }
+        assert!(fs.fs_dir.read().defers_stage_delete(r.block));
+        fs.worker_manager.write().deleted_block(1, r.block);
+        assert_eq!(balance(&fs), 42);
+        if cut.is_some() {
+            assert!(fs.fill_generation().is_err());
+            continue;
+        }
+        let mut wrong = ops.clone();
+        if let JournalEntry::Delete(e) = &mut wrong[0] {
+            e.op_id += 1
+        } else {
+            panic!()
+        }
+        log.apply_ops(wrong);
+        assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().waiting, 1);
+        assert!(!fs
+            .worker_manager
+            .read()
+            .block_map
+            .deletion_pending(1, r.block));
+        log.apply_ops(ops);
+        fs.sweep_at(None, 1, i64::MAX).unwrap();
+        assert_eq!(balance(&fs), 42);
+        for _ in 0..2 {
+            report_stage(&fs, r.block, false, BlockReportStatus::Deleted);
+        }
+        assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
+        assert_eq!(balance(&fs), 0);
+    }
+}
+
+#[test]
+fn read_through_disabled_log_and_replaced_worker_never_dispatch() {
+    let (fs, m) = setup();
+    let a = claim(&fs, &m, 1);
+    let inode = fs.begin_stage(&a).unwrap();
+    drop(a);
+    assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().waiting, 1);
+    assert!(fs
+        .fs_dir
+        .read()
+        .store
+        .get_inode(inode, None)
+        .unwrap()
+        .is_some());
+
+    let (mut log, fs, m) = logged();
+    worker(&fs);
+    let a = claim(&fs, &m, 1);
+    let r = allocate(&fs, &a);
+    drop(a);
+    fs.sweep_at(None, 1, i64::MAX).unwrap();
+    log.apply(&fs);
+    fs.worker_manager
+        .write()
+        .worker_map
+        .workers
+        .get_mut(&1)
+        .unwrap()
+        .worker_session_id = "new".into();
+    assert!(fs.sweep_at(None, 1, i64::MAX).is_err());
+    assert!(fs.fill_generation().is_err());
+    assert!(!fs
+        .worker_manager
+        .read()
+        .block_map
+        .deletion_pending(1, r.block));
+    assert_eq!(balance(&fs), m.block_size());
 }

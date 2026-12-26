@@ -3397,6 +3397,8 @@ impl MasterFilesystem {
         let mut delete_blocks = Vec::new();
         let mut missing_blocks = 0usize;
         let mut not_file_blocks = 0usize;
+        #[cfg(feature = "read-through-poc")]
+        let mut deferred_stage = false;
         for item in list.blocks {
             match item.status {
                 // Quarantined goes through the inode check too: a quarantined
@@ -3409,7 +3411,18 @@ impl MasterFilesystem {
                     // its delete until the extent is released.
                     let defer_writing_delete =
                         item.status == BlockReportStatus::Writing && !list.full_report;
-                    let state = match self.block_inode_state(item.id) {
+                    #[cfg(feature = "read-through-poc")]
+                    let lookup = {
+                        let d = self.fs_dir.read();
+                        if d.defers_stage_delete(item.id) {
+                            deferred_stage = true;
+                            continue;
+                        }
+                        d.block_inode_state(item.id)
+                    };
+                    #[cfg(not(feature = "read-through-poc"))]
+                    let lookup = self.block_inode_state(item.id);
+                    let state = match lookup {
                         Ok(v) => v,
                         // Store failure only (RocksDB read/decode); payload cannot cause it.
                         // Pre-existing: item skipped, report acks, worker never resends, so a
@@ -3555,6 +3568,11 @@ impl MasterFilesystem {
                     let was_file = matches!(state, BlockInodeState::File);
                     let recheck = match (state, fs_dir_guard.as_ref()) {
                         (BlockInodeState::File, Some(fs_dir)) => {
+                            #[cfg(feature = "read-through-poc")]
+                            if fs_dir.defers_stage_delete(item.id) {
+                                deferred_stage = true;
+                                continue;
+                            }
                             match fs_dir.block_inode_state(item.id) {
                                 Ok(v) => v,
                                 Err(e) => {
@@ -3592,6 +3610,17 @@ impl MasterFilesystem {
         drop(wm);
         drop(fs_dir_guard);
 
+        // A partial inventory cannot establish absence while a local stage
+        // deletion is waiting for its journal entry. Still apply unrelated items.
+        #[cfg(feature = "read-through-poc")]
+        let full_reported_blocks = if deferred_stage {
+            self.reset_full_block_report(list.worker_id);
+            None
+        } else {
+            full_reported_blocks
+        };
+        #[cfg(not(feature = "read-through-poc"))]
+        let deferred_stage = false;
         // Keep the block ids of a completing batch so a failure can be retried.
         let retry_blocks = full_reported_blocks.clone();
         let corrupt_handler = if corrupt_blocks.is_empty() && quarantined_blocks.is_empty() {
@@ -3650,7 +3679,7 @@ impl MasterFilesystem {
             corrupt_blocks,
             #[cfg(test)]
             quarantined_blocks,
-            restart_full_report: false,
+            restart_full_report: deferred_stage,
         })
     }
 

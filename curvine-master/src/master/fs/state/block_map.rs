@@ -38,6 +38,13 @@ impl BlockMap {
         }
     }
 
+    #[cfg(feature = "read-through-poc")]
+    pub(crate) fn deletion_pending(&self, worker: u32, block: i64) -> bool {
+        self.remove_blocks
+            .get(&worker)
+            .is_some_and(|ids| ids.contains(&block))
+    }
+
     pub fn remove_block(&mut self, worker_id: u32, block_id: i64) {
         self.remove_blocks
             .entry(worker_id)

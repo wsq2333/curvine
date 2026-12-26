@@ -28,6 +28,7 @@ pub(crate) struct Trial {
     staging: String,
     root_id: Option<i64>,
     halted: bool,
+    deletion: Option<PendingDelete>,
     ttl_ms: i64,
     current: Option<Stage>,
     tracker: Weak<Mutex<NewCacheFiles>>,
@@ -122,6 +123,7 @@ impl MasterFilesystem {
             staging,
             root_id,
             halted: false,
+            deletion: None,
             ttl_ms: i64::try_from(ttl.as_millis()).map_err(|_| stale())?,
             current: None,
             tracker: Arc::downgrade(&self.new_cache_files),
@@ -431,11 +433,15 @@ impl MasterFilesystem {
         if epoch != t.attempts.epoch {
             return Err(stale());
         }
+        if t.deletion.is_some() {
+            return self.poll_stage_delete(&mut d, epoch);
+        }
         let Some(root_id) = t.root_id else {
             return Ok(outcome);
         };
         let root = t.staging.clone();
         let mount = t.mount.clone();
+        let generation = t.attempts.generation();
         let active = t.attempts.live_writer();
         Self::check_fill_mount(&d, &mount)?;
         let parent = raw(&d, &root)?.get_last_inode().ok_or_else(stale)?;
@@ -455,46 +461,147 @@ impl MasterFilesystem {
         if more {
             outcome.next = candidates.last().map(|(name, _)| name.clone());
         }
-        let mut deleted = Vec::new();
-        let result = (|| -> FsResult<()> {
-            for (name, id) in candidates {
-                let inp = raw(&d, &format!("{root}/{name}"))?;
-                let n = inp.get_last_inode().ok_or_else(stale)?;
-                let Some(m) = Marker::read(n.as_ref()) else {
-                    outcome.quarantined += 1;
-                    continue;
-                };
-                if n.id() != id
-                    || m.attempt != name
-                    || m.root != root_id
-                    || m.mount != mount.info().mount_id
-                    || m.fingerprint != mount.fingerprint()
-                    || m.deadline < m.created
-                    || !below(&mount.info().cv_path, &m.target)
-                    || inp.get_inode(-2).is_none_or(|p| p.id() != root_id)
-                    || n.as_file_ref()?.nlink != 1
-                    || raw(&d, &m.target)?
-                        .get_last_inode()
-                        .is_some_and(|p| p.id() == id)
-                {
-                    outcome.quarantined += 1;
-                    continue;
-                }
-                if active || now < m.deadline {
-                    outcome.waiting += 1;
-                    continue;
-                }
-                deleted.push(d.delete(&inp, false)?);
-                outcome.removed += 1;
+
+        for (name, id) in candidates {
+            let inp = raw(&d, &format!("{root}/{name}"))?;
+            let n = inp.get_last_inode().ok_or_else(stale)?;
+            let Some(m) = Marker::read(n.as_ref()) else {
+                outcome.quarantined += 1;
+                continue;
+            };
+            if n.id() != id
+                || m.attempt != name
+                || m.root != root_id
+                || m.mount != mount.info().mount_id
+                || m.fingerprint != mount.fingerprint()
+                || m.generation > generation
+                || m.deadline < m.created
+                || !below(&mount.info().cv_path, &m.target)
+                || inp.get_inode(-2).is_none_or(|p| p.id() != root_id)
+                || n.as_file_ref()?.nlink != 1
+                || raw(&d, &m.target)?
+                    .get_last_inode()
+                    .is_some_and(|p| p.id() == id)
+            {
+                outcome.quarantined += 1;
+                continue;
             }
-            Ok(())
-        })();
-        drop(d);
-        for del in deleted {
-            self.remove_worker_blocks(&del)
+            if active || now < m.deadline {
+                outcome.waiting += 1;
+                continue;
+            }
+            let path = inp.canonical_path().to_string();
+            let file = n.as_file_ref()?;
+            let mut saved = DeleteResult::default();
+            let replica = match file.blocks.as_slice() {
+                [] => None,
+                [b] if InodeId::get_id(b.id) == id => {
+                    let locs = d.get_locations(b)?;
+                    let [loc] = locs.as_slice() else {
+                        return Err(stale());
+                    };
+                    let wm = self.worker_manager.read();
+                    let w = wm
+                        .get_worker(loc.worker_id)
+                        .filter(|w| w.is_live())
+                        .ok_or_else(stale)?;
+                    let replica = (b.id, loc.worker_id, w.worker_session_id.clone());
+                    saved.blocks.insert(b.id, locs);
+                    Some(replica)
+                }
+                _ => return Err(stale()),
+            };
+            if !d.journal_writer.expect_fill(&path, None, epoch.term) {
+                outcome.waiting += 1;
+                outcome.next = None;
+                break;
+            }
+            // Preserve the identity even if the store mutates before returning an error.
+            d.trial()?.deletion = Some(PendingDelete {
+                epoch,
+                inode: id,
+                path: path.clone(),
+                replica,
+                saved,
+                dispatched: false,
+            });
+            let at = LocalTime::mills() as i64;
+            let result = d.unprotected_delete(&inp, at).and_then(|del| {
+                let p = d.trial()?.deletion.as_mut().ok_or_else(stale)?;
+                if del.blocks.keys().any(|id| !p.saved.blocks.contains_key(id)) {
+                    return Err(stale());
+                }
+                // Keep the original inline/preallocated location even if the store
+                // omitted it from the delete result.
+                let locations = std::mem::take(&mut p.saved.blocks);
+                p.saved = del;
+                p.saved.blocks = locations;
+                d.journal_writer.log_delete(&d, &path, at)
+            });
+            if let Err(e) = result {
+                d.halt_fill();
+                return Err(e);
+            }
+            outcome.waiting += 1;
+            outcome.next = Some(name);
+            break;
         }
-        result?;
         Ok(outcome)
+    }
+
+    // The caller polls without retaining a tree guard between invocations.
+    fn poll_stage_delete(&self, d: &mut FsDir, epoch: Epoch) -> FsResult<Sweep> {
+        let t = d.fills.as_deref().ok_or_else(stale)?;
+        let p = t.deletion.as_ref().ok_or_else(stale)?;
+        let mut result = Sweep {
+            waiting: 1,
+            ..Default::default()
+        };
+        if p.epoch != epoch || d.store.get_inode(p.inode, None)?.is_some() {
+            return Err(stale());
+        }
+        Self::check_fill_mount(d, &t.mount)?;
+        if !d.journal_writer.fill_confirmed(&p.path, None, epoch.term) {
+            return Ok(result);
+        }
+        if let Some((block, worker, session)) = &p.replica {
+            let mut wm = self.worker_manager.write();
+            if wm
+                .get_worker(*worker)
+                .is_none_or(|w| !w.is_live() || w.worker_session_id != *session)
+            {
+                d.halt_fill();
+                return Err(stale());
+            }
+            if !p.dispatched {
+                wm.remove_blocks(&p.saved);
+                d.trial()?.deletion.as_mut().ok_or_else(stale)?.dispatched = true;
+                return Ok(result);
+            }
+            if wm.block_map.deletion_pending(*worker, *block) {
+                return Ok(result);
+            }
+        }
+        d.trial()?.deletion = None;
+        result.waiting = 0;
+        result.removed = 1;
+        Ok(result)
+    }
+}
+struct PendingDelete {
+    epoch: Epoch,
+    inode: i64,
+    path: String,
+    replica: Option<(i64, u32, String)>,
+    saved: DeleteResult,
+    dispatched: bool,
+}
+impl FsDir {
+    pub(super) fn defers_stage_delete(&self, block: i64) -> bool {
+        self.fills
+            .as_ref()
+            .and_then(|t| t.deletion.as_ref())
+            .is_some_and(|p| !p.dispatched && p.saved.blocks.contains_key(&block))
     }
 }
 
@@ -697,7 +804,7 @@ impl MasterFilesystem {
             }
             if !d
                 .journal_writer
-                .fill_confirmed(&st.path, a.object.target(), epoch.term)
+                .fill_confirmed(&st.path, Some(a.object.target()), epoch.term)
             {
                 return Ok(Unknown);
             }
@@ -720,15 +827,25 @@ impl MasterFilesystem {
             return Ok(Stale);
         }
         let epoch = self.fill_epoch(d)?;
+        let now = Instant::now();
+        if d.trial()?.attempts.phase(now, epoch, a) != Ok(Phase::Sealed) {
+            return Ok(Stale);
+        }
+        if d.trial()?.deletion.is_some()
+            || !d
+                .journal_writer
+                .expect_fill(src.path(), Some(target.path()), epoch.term)
+        {
+            return Ok(Unknown);
+        }
         if d.trial()?
             .attempts
-            .advance(Instant::now(), epoch, a, Phase::Publishing)
+            .advance(now, epoch, a, Phase::Publishing)
             .is_err()
         {
             return Ok(Stale);
         }
-        d.journal_writer
-            .expect_fill(src.path(), target.path(), epoch.term);
+
         // No public rename: both lookups, the final fence and the batch share one guard.
         if d.rename(&src, &target, RenameFlags::NO_REPLACE).is_err() {
             d.halt_fill();

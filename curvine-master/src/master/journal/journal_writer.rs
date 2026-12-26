@@ -360,7 +360,7 @@ impl JournalWriter {
         #[cfg(feature = "read-through-poc")]
         if self.enable && entry.src.contains("/.curvine-rt-stage/") {
             if let Some(p) = self.fill.lock().as_mut() {
-                if p.src == entry.src && p.dst == entry.dst && p.op.is_none() {
+                if p.src == entry.src && p.dst.as_ref() == Some(&entry.dst) && p.op.is_none() {
                     p.op = Some(entry.op_id)
                 }
             }
@@ -375,6 +375,14 @@ impl JournalWriter {
             path: path.as_ref().to_string(),
             mtime,
         };
+        #[cfg(feature = "read-through-poc")]
+        if self.enable && entry.path.contains("/.curvine-rt-stage/") {
+            if let Some(p) = self.fill.lock().as_mut() {
+                if p.dst.is_none() && p.src == entry.path && p.op.is_none() {
+                    p.op = Some(entry.op_id);
+                }
+            }
+        }
         self.send(fs_dir, JournalEntry::Delete(entry))
     }
 
@@ -574,7 +582,7 @@ impl JournalWriter {
 #[cfg(feature = "read-through-poc")]
 struct PendingFill {
     src: String,
-    dst: String,
+    dst: Option<String>,
     term: u64,
     op: Option<u64>,
     applied: bool,
@@ -582,33 +590,43 @@ struct PendingFill {
 
 #[cfg(feature = "read-through-poc")]
 impl JournalWriter {
-    // Only one isolated writer. Replacing the slot invalidates every old callback.
-    pub(crate) fn expect_fill(&self, src: &str, dst: &str, term: u64) {
-        *self.fill.lock() = self.enable.then(|| PendingFill {
+    // One in-flight stage mutation. Delete has no destination.
+    pub(crate) fn expect_fill(&self, src: &str, dst: Option<&str>, term: u64) -> bool {
+        if !self.enable {
+            return dst.is_some(); // Memory-only publication never receives confirmation.
+        }
+        let mut slot = self.fill.lock();
+        if slot.as_ref().is_some_and(|p| !p.applied) {
+            return false;
+        }
+        *slot = Some(PendingFill {
             src: src.into(),
-            dst: dst.into(),
+            dst: dst.map(str::to_owned),
             term,
             op: None,
             applied: false,
         });
+        true
     }
-    pub(crate) fn applied_fill(&self, e: &RenameEntry, term: u64) {
+    pub(crate) fn applied_fill(&self, entry: &JournalEntry, term: u64) {
+        let (src, dst, op) = match entry {
+            JournalEntry::Rename(e) if e.flags == RenameFlags::NO_REPLACE.bits() => {
+                (&e.src, Some(&e.dst), e.op_id)
+            }
+            JournalEntry::Delete(e) => (&e.path, None, e.op_id),
+            _ => return,
+        };
         if let Some(p) = self.fill.lock().as_mut() {
-            if p.op == Some(e.op_id)
-                && p.term == term
-                && p.src == e.src
-                && p.dst == e.dst
-                && e.flags == RenameFlags::NO_REPLACE.bits()
-            {
+            if p.term == term && p.op == Some(op) && &p.src == src && p.dst.as_ref() == dst {
                 p.applied = true;
             }
         }
     }
-    pub(crate) fn fill_confirmed(&self, src: &str, dst: &str, term: u64) -> bool {
+    pub(crate) fn fill_confirmed(&self, src: &str, dst: Option<&str>, term: u64) -> bool {
         self.fill
             .lock()
             .as_ref()
-            .is_some_and(|p| p.src == src && p.dst == dst && p.term == term && p.applied)
+            .is_some_and(|p| p.src == src && p.dst.as_deref() == dst && p.term == term && p.applied)
     }
 }
 

@@ -380,9 +380,14 @@ impl JournalLoader {
             applied.op_id = op_entry.op_id();
             applied.rpc_id = op_entry.rpc_id();
             #[cfg(feature = "read-through-poc")]
-            if let JournalEntry::Rename(e) = &op_entry {
-                if is_leader && !self.ignore_reply_error && e.src.contains("/.curvine-rt-stage/") {
-                    fills.push(e.clone());
+            if is_leader && !self.ignore_reply_error {
+                let stage = match &op_entry {
+                    JournalEntry::Rename(e) => Some(&e.src),
+                    JournalEntry::Delete(e) => Some(&e.path),
+                    _ => None,
+                };
+                if stage.is_some_and(|s| s.contains("/.curvine-rt-stage/")) {
+                    fills.push(op_entry.clone());
                 }
             }
             match op_entry {
@@ -422,8 +427,8 @@ impl JournalLoader {
         }
         self.set_applied(applied)?;
         #[cfg(feature = "read-through-poc")]
-        for rename in fills {
-            self.fill_writer.applied_fill(&rename, entry.term);
+        for mutation in fills {
+            self.fill_writer.applied_fill(&mutation, entry.term);
         }
         crate::fault_point! {
             sync,
