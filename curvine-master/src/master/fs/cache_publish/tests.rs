@@ -1560,6 +1560,119 @@ fn read_through_sweep_cursor_and_delete_do_not_displace_a_publication() {
 }
 
 #[test]
+fn read_through_dispatched_delete_and_publication_ack_are_independent() {
+    // Old delete ACK before rename apply, after apply, or after confirmation.
+    for ack in 0..3 {
+        let (mut log, fs, m) = logged();
+        worker(&fs);
+        let a = claim_size(&fs, &m, 1, MIB);
+        let mut old = allocate(&fs, &a);
+        let mut disk = VfsDataset::from_conf("delayed-ack", &disk_conf(&log.dir)).unwrap();
+        let mut old_block = fs.allocate_stage_block(&a).unwrap().block;
+        old_block.len = old.contiguous;
+        old.storage = write_disk(&mut disk, &old_block);
+        fs.seal_stage(&a, old.clone()).unwrap();
+        drop(a);
+        let b = claim_size(&fs, &m, 2, 16 * MIB);
+        let new = allocate(&fs, &b);
+        let mut block = fs.allocate_stage_block(&b).unwrap().block;
+        block.len = new.contiguous;
+        let mut receipt = new.clone();
+        receipt.storage = write_disk(&mut disk, &block);
+        fs.seal_stage(&b, receipt.clone()).unwrap();
+        assert_eq!(balance(&fs), 17 * MIB);
+        // The active writer may sort before the old one.
+        fs.sweep_at(None, 64, i64::MAX).unwrap();
+        assert!(fs.fs_dir.read().defers_stage_delete(old.block));
+        assert_eq!(fs.publish_stage(&b).unwrap(), Publication::Unknown);
+        assert!(!fs.exists(b.object.target()).unwrap());
+        log.apply(&fs);
+        // Journal apply alone is not enough. Register the delete first.
+        assert_eq!(fs.publish_stage(&b).unwrap(), Publication::Unknown);
+        assert!(!fs.exists(b.object.target()).unwrap());
+        let sweep = || fs.sweep_at(None, 1, i64::MAX).unwrap();
+        for _ in 0..2 {
+            assert_eq!(sweep().waiting, 1);
+            assert!(fs
+                .worker_manager
+                .read()
+                .block_map
+                .deletion_pending(1, old.block));
+        }
+        fs.worker_manager.write().deleted_block(1, new.block);
+        assert_eq!(balance(&fs), 17 * MIB);
+        assert_eq!(fs.publish_stage(&b).unwrap(), Publication::Unknown);
+        assert!(fs.exists(b.object.target()).unwrap());
+        assert_eq!(sweep().waiting, 1);
+        let mut deleted = || {
+            disk.remove_block(&old_block).unwrap();
+            assert!(disk.get_block(old.block).is_none());
+            for _ in 0..2 {
+                report_stage(&fs, old.block, false, BlockReportStatus::Deleted);
+            }
+            assert_eq!(sweep().removed, 1);
+            assert_eq!(sweep().removed, 0);
+            assert_eq!(balance(&fs), 16 * MIB);
+            assert!(!fs
+                .worker_manager
+                .read()
+                .block_map
+                .deletion_pending(1, old.block));
+        };
+        if ack == 0 {
+            deleted();
+        }
+        log.apply(&fs);
+        if ack == 1 {
+            deleted();
+        }
+        assert_eq!(fs.publish_stage(&b).unwrap(), Publication::Published);
+        if ack == 2 {
+            assert_eq!(balance(&fs), 17 * MIB);
+            deleted();
+        }
+        assert_eq!(fs.publish_stage(&b).unwrap(), Publication::AlreadyPublished);
+        let d = fs.fs_dir.read();
+        let path = raw(&d, b.object.target()).unwrap();
+        let inode = path.get_last_inode().unwrap();
+        let file = inode.as_file_ref().unwrap();
+        assert_eq!(file.block_ids(), [new.block]);
+        let locs = d.get_locations(&file.blocks[0]).unwrap();
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].worker_id, 1);
+        assert_eq!(locs[0].storage_type, receipt.storage);
+        drop(path);
+        drop(d);
+        let meta = disk.get_readable_block(new.block).unwrap();
+        let (_, dir) = disk.layout_for(meta).unwrap();
+        assert_eq!(
+            std::fs::read(FileLayout::block_path(&dir, meta).unwrap()).unwrap(),
+            vec![13; block.len as usize]
+        );
+    }
+}
+
+#[test]
+fn read_through_dispatched_delete_cannot_cross_worker_sessions() {
+    let (mut log, fs, m) = logged();
+    worker(&fs);
+    let a = claim(&fs, &m, 1);
+    let old = allocate(&fs, &a);
+    drop(a);
+    log.dispatch(&fs, old.block);
+    fs.worker_manager
+        .write()
+        .worker_map
+        .workers
+        .get_mut(&1)
+        .unwrap()
+        .worker_session_id = "restart".into();
+    assert!(fs.sweep_at(None, 1, i64::MAX).is_err());
+    assert!(fs.fill_generation().is_err());
+    assert_eq!(balance(&fs), m.block_size());
+}
+
+#[test]
 fn read_through_local_media_requires_a_final_device() {
     use StorageType::*;
     for requested in [Disk, Ssd, Hdd, Mem, SpdkDisk, Ufs] {

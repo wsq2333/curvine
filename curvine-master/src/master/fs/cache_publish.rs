@@ -668,7 +668,9 @@ impl MasterFilesystem {
             return Err(stale());
         }
         Self::check_fill_mount(d, &t.mount)?;
-        if !d.journal_writer.fill_confirmed(&p.path, None, epoch.term) {
+        // After dispatch the slot may already belong to another rename.
+        // The pending replica is tracked independently until its Deleted ACK.
+        if !p.dispatched && !d.journal_writer.fill_confirmed(&p.path, None, epoch.term) {
             return Ok(result);
         }
         if let Some((block, worker, session)) = &p.replica {
@@ -953,10 +955,21 @@ impl MasterFilesystem {
         if d.trial()?.attempts.phase(now, epoch, a) != Ok(Phase::Sealed) {
             return Ok(Stale);
         }
-        if d.trial()?.deletion.is_some()
-            || !d
-                .journal_writer
-                .expect_fill(src.path(), Some(target.path()), epoch.term)
+        if let Some(p) = &d.trial()?.deletion {
+            if !p.dispatched {
+                return Ok(Unknown);
+            }
+            // Publishing behind a pending delete is safe only on the same
+            // live worker session, checked above under the worker guard.
+            if !matches!(&p.replica, Some((_, worker, session)) if *worker == a.worker && *session == a.session)
+            {
+                d.halt_fill();
+                return Ok(Unknown);
+            }
+        }
+        if !d
+            .journal_writer
+            .expect_fill(src.path(), Some(target.path()), epoch.term)
         {
             return Ok(Unknown);
         }
