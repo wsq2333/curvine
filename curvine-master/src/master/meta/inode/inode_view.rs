@@ -609,7 +609,16 @@ impl InodeView {
                     replicas: f.replicas as i32,
                     block_size: f.block_size as i64,
                     file_type: f.file_type,
-                    x_attr: f.features.x_attr.clone(),
+                    x_attr: {
+                        let attrs = f.features.x_attr.clone();
+                        #[cfg(feature = "read-through-poc")]
+                        let attrs = {
+                            let mut attrs = attrs;
+                            attrs.remove(crate::master::fs::cache_publish::MARK);
+                            attrs
+                        };
+                        attrs
+                    },
                     storage_policy: f.storage_policy.clone(),
                     owner: acl.owner.to_owned(),
                     group: acl.group.to_owned(),
@@ -634,7 +643,16 @@ impl InodeView {
                     replicas: 0,
                     block_size: 0,
                     file_type: FileType::Dir,
-                    x_attr: d.features.x_attr.clone(),
+                    x_attr: {
+                        let attrs = d.features.x_attr.clone();
+                        #[cfg(feature = "read-through-poc")]
+                        let attrs = {
+                            let mut attrs = attrs;
+                            attrs.remove(crate::master::fs::cache_publish::MARK);
+                            attrs
+                        };
+                        attrs
+                    },
                     storage_policy: d.storage_policy.clone(),
                     owner: acl.owner.to_owned(),
                     group: acl.group.to_owned(),

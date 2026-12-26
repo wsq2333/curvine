@@ -568,12 +568,18 @@ impl MasterFilesystem {
     }
 
     pub fn mkdir_with_opts<T: AsRef<str>>(&self, path: T, opts: MkdirOpts) -> FsResult<FileStatus> {
+        #[cfg(feature = "read-through-poc")]
+        if opts.x_attr.contains_key(cache_publish::MARK) {
+            return err_box!("reserved attribute");
+        }
         self.check_mount_write(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
         // Re-check under the namespace lock: an update can install a read-only view between the early gate and here.
         self.check_mount_write(path.as_ref())?;
         self.master_monitor.check_serving()?;
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
+        #[cfg(feature = "read-through-poc")]
+        fs_dir.reject_fill_write(inp.canonical_path())?;
         Self::check_not_reserved_path(inp.path())?;
 
         // Creation of root directory is not allowed
@@ -705,6 +711,8 @@ impl MasterFilesystem {
 
         #[cfg(feature = "read-through-poc")]
         fs_dir.invalidate_fill(inp.canonical_path());
+        #[cfg(feature = "read-through-poc")]
+        fs_dir.guard_ancestor(inp.canonical_path())?;
         // Entries already inside /.Trash are always purged permanently, so the
         // bin cannot be used to hide data from a purge.
         let in_trash = trash::is_trash_path(inp.path());
@@ -1093,6 +1101,8 @@ impl MasterFilesystem {
 
         #[cfg(feature = "read-through-poc")]
         fs_dir.invalidate_fill(inp.canonical_path());
+        #[cfg(feature = "read-through-poc")]
+        fs_dir.guard_ancestor(inp.canonical_path())?;
         let mut free_res = fs_dir.free(&inp, recursive)?;
         drop(fs_dir);
 
@@ -1181,6 +1191,8 @@ impl MasterFilesystem {
         {
             fs_dir.invalidate_fill(src_canonical);
             fs_dir.invalidate_fill(dst_canonical);
+            fs_dir.guard_ancestor(src_canonical)?;
+            fs_dir.guard_ancestor(dst_canonical)?;
         }
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
             self.remove_worker_blocks(&del_res);
@@ -1365,6 +1377,10 @@ impl MasterFilesystem {
         if !flags.create() {
             return err_box!("create_with_opts requires O_CREAT flag");
         }
+        #[cfg(feature = "read-through-poc")]
+        if opts.x_attr.contains_key(cache_publish::MARK) {
+            return err_box!("reserved attribute");
+        }
         let path = path.as_ref();
 
         self.check_mount_write(path)?;
@@ -1396,6 +1412,8 @@ impl MasterFilesystem {
         self.check_mount_write(path)?;
         self.master_monitor.check_serving()?;
         let inp = self.resolve_path(&fs_dir, path)?;
+        #[cfg(feature = "read-through-poc")]
+        fs_dir.reject_fill_write(inp.canonical_path())?;
         Self::check_not_reserved_path(inp.path())?;
 
         let last_inode = inp.get_last_inode();
@@ -1505,6 +1523,10 @@ impl MasterFilesystem {
     ) -> FsResult<FileBlocks> {
         let path = path.as_ref();
 
+        #[cfg(feature = "read-through-poc")]
+        if opts.x_attr.contains_key(cache_publish::MARK) {
+            return err_box!("reserved attribute");
+        }
         if flags.read_only() {
             if flags.truncate() {
                 return err_box!("cannot combine O_RDONLY with O_TRUNC");
@@ -1519,6 +1541,8 @@ impl MasterFilesystem {
         let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(path)?;
         let inp = self.resolve_path(&fs_dir, path)?;
+        #[cfg(feature = "read-through-poc")]
+        fs_dir.reject_fill_write(inp.canonical_path())?;
         Self::check_not_reserved_path(inp.path())?;
 
         let inode = match inp.get_last_inode() {
@@ -1598,6 +1622,10 @@ impl MasterFilesystem {
     pub fn exists<T: AsRef<str>>(&self, path: T) -> FsResult<bool> {
         let fs_dir = self.fs_dir.read();
         let inp = self.resolve_path_raw(&fs_dir, path.as_ref())?;
+        #[cfg(feature = "read-through-poc")]
+        if fs_dir.hidden_stage(&inp) {
+            return Ok(false);
+        }
         if trash::is_staging_path(inp.path()) {
             return Ok(false);
         }
@@ -1754,6 +1782,10 @@ impl MasterFilesystem {
         }
         let mut all_statuses = Vec::new();
         for path in &paths {
+            #[cfg(feature = "read-through-poc")]
+            if fs_dir.hidden_stage(path) {
+                continue;
+            }
             if trash::is_staging_path(path.path()) {
                 continue;
             }
@@ -1812,6 +1844,8 @@ impl MasterFilesystem {
     /// Internal reclamation goes through `FsDir` directly and is not affected.
     fn resolve_path(&self, fs_dir: &FsDir, path: &str) -> FsResult<InodePath> {
         let inp = self.resolve_path_raw(fs_dir, path)?;
+        #[cfg(feature = "read-through-poc")]
+        fs_dir.reject_stage(&inp)?;
         Self::check_not_staging_path(inp.canonical_path())?;
         Ok(inp)
     }
@@ -2044,11 +2078,17 @@ impl MasterFilesystem {
     ) -> FsResult<InodePtr> {
         match inode_id {
             Some(v) if v > 0 => match fs_dir.store.get_inode(v, None)? {
-                Some(view) => Ok(InodePtr::from_owned(view)),
+                Some(view) => {
+                    #[cfg(feature = "read-through-poc")]
+                    fs_dir.check_stage_id(&view)?;
+                    Ok(InodePtr::from_owned(view))
+                }
                 None => err_ext!(FsError::file_not_found(path).ctx(format!("inode_id={}", v))),
             },
             _ => {
                 let inp = self.resolve_path_raw(fs_dir, path)?;
+                #[cfg(feature = "read-through-poc")]
+                fs_dir.reject_stage(&inp)?;
                 match inp.task_last() {
                     Some(ptr) => Ok(ptr),
                     None => err_ext!(FsError::file_not_found(path)),
@@ -2064,7 +2104,11 @@ impl MasterFilesystem {
     ) -> FsResult<InodePtr> {
         match inode_id {
             Some(v) if v > 0 => match fs_dir.store.get_inode(v, None)? {
-                Some(view) => Ok(InodePtr::from_owned(view)),
+                Some(view) => {
+                    #[cfg(feature = "read-through-poc")]
+                    fs_dir.check_stage_id(&view)?;
+                    Ok(InodePtr::from_owned(view))
+                }
                 None => err_ext!(FsError::file_not_found(path).ctx(format!("inode_id={}", v))),
             },
 
@@ -4552,6 +4596,8 @@ impl MasterFilesystem {
         let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(path.as_ref())?;
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
+        #[cfg(feature = "read-through-poc")]
+        fs_dir.reject_fill_write(inp.canonical_path())?;
         Self::check_not_reserved_path(inp.path())?;
         Self::check_not_internal_x_attr(&opts)?;
         let status = fs_dir.set_attr(inp, opts)?;
@@ -4615,6 +4661,8 @@ impl MasterFilesystem {
         let target = target.as_ref().to_string();
         let link = self.resolve_path(&fs_dir, link.as_ref())?;
         Self::check_not_reserved_path(link.path())?;
+        #[cfg(feature = "read-through-poc")]
+        fs_dir.reject_fill_write(link.canonical_path())?;
         self.check_path_length(link.canonical_path())?;
         fs_dir.symlink(target, link, force, mode, owner, group)
     }
@@ -4627,6 +4675,11 @@ impl MasterFilesystem {
         self.check_mount_write(dst_path.as_ref())?;
         let src_path = self.resolve_path(&fs_dir, src_path.as_ref())?;
         let dst_path = self.resolve_path(&fs_dir, dst_path.as_ref())?;
+        #[cfg(feature = "read-through-poc")]
+        {
+            fs_dir.reject_fill_write(src_path.canonical_path())?;
+            fs_dir.reject_fill_write(dst_path.canonical_path())?;
+        }
         Self::check_not_reserved_path(src_path.path())?;
         Self::check_not_reserved_path(dst_path.path())?;
 

@@ -25,6 +25,10 @@ use std::time::Instant;
 pub(crate) struct Trial {
     mount: EligibleMount,
     attempts: Attempts,
+    staging: String,
+    root_id: Option<i64>,
+    ttl_ms: i64,
+    current: Option<Stage>,
 }
 
 fn below(root: &str, path: &str) -> bool {
@@ -94,7 +98,26 @@ impl MasterFilesystem {
         }
         Self::check_fill_mount(&d, &mount)?;
         let attempts = Attempts::new(epoch, generation, 64, ttl).ok_or_else(stale)?;
-        d.fills = Some(Box::new(Trial { mount, attempts }));
+        let staging = format!("{root}/{STAGING}");
+        if self.mount_table.path_is_under_bind_view(root)
+            || self.mount_table.bind_view_source_ancestor(root)?.is_some()
+        {
+            return Err(stale());
+        }
+        let inp = raw(&d, &staging)?;
+        let root_id = match inp.get_last_inode() {
+            Some(n) if n.is_stage_root() => Some(n.id()),
+            Some(_) => return Err(stale()),
+            None => None,
+        };
+        d.fills = Some(Box::new(Trial {
+            mount,
+            attempts,
+            staging,
+            root_id,
+            ttl_ms: i64::try_from(ttl.as_millis()).map_err(|_| stale())?,
+            current: None,
+        }));
         Ok(())
     }
 
@@ -174,3 +197,178 @@ impl MasterFilesystem {
 #[cfg(test)]
 #[path = "cache_publish/tests.rs"]
 mod tests;
+
+const STAGING: &str = ".curvine-rt-stage";
+pub(crate) const MARK: &str = "\0curvine.rt.v1";
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Clone)]
+struct Marker {
+    attempt: String,
+    target: String,
+    parent: i64,
+    root: i64,
+    mount: u32,
+    generation: u64,
+    fingerprint: String,
+    etag: String,
+    len: i64,
+    created: i64,
+    deadline: i64,
+}
+struct Stage {
+    path: String,
+    inode: i64,
+    marker: Marker,
+}
+
+fn raw(d: &FsDir, path: &str) -> FsResult<InodePath> {
+    Ok(InodePath::resolve(d.root_ptr(), path, &d.store)?)
+}
+
+impl InodeView {
+    pub(crate) fn is_stage_root(&self) -> bool {
+        self.is_dir()
+            && self.name() == STAGING
+            && self
+                .x_attr()
+                .is_ok_and(|x| x.get(MARK).is_some_and(|b| b == b"root-v1"))
+    }
+}
+
+impl FsDir {
+    pub(crate) fn hidden_stage(&self, inp: &InodePath) -> bool {
+        inp.get_inodes().iter().any(|n| n.is_stage_root())
+            || self
+                .fills
+                .as_ref()
+                .is_some_and(|t| below(&t.staging, inp.canonical_path()))
+    }
+    pub(crate) fn reject_stage(&self, inp: &InodePath) -> FsResult<()> {
+        if self.hidden_stage(inp) {
+            return err_ext!(FsError::file_not_found(inp.path()));
+        }
+        Ok(())
+    }
+    pub(super) fn reject_fill_write(&self, path: &str) -> FsResult<()> {
+        if self
+            .fills
+            .as_ref()
+            .is_some_and(|t| below(&t.mount.info().cv_path, path))
+        {
+            return err_ext!(FsError::read_only_msg(
+                "exclusive read-through trial".to_owned()
+            ));
+        }
+        Ok(())
+    }
+    pub(super) fn guard_ancestor(&self, path: &str) -> FsResult<()> {
+        if self.fills.as_ref().is_some_and(|t| below(path, &t.staging)) {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_stage_id(&self, n: &InodeView) -> FsResult<()> {
+        if n.x_attr()?.contains_key(MARK) {
+            self.reject_stage(&raw(self, &self.get_inode_path(n.id())?)?)?;
+        }
+        Ok(())
+    }
+    fn stage_path(&self, a: &Attempt) -> FsResult<InodePath> {
+        let t = self.fills.as_ref().ok_or_else(stale)?;
+        let st = t.current.as_ref().ok_or_else(stale)?;
+        let inp = raw(self, &st.path)?;
+        let n = inp.get_last_inode().ok_or_else(stale)?;
+        let p = inp.get_inode(-2).ok_or_else(stale)?;
+        if n.id() != st.inode
+            || n.name() != a.id
+            || st.marker.attempt != a.id
+            || !p.is_stage_root()
+            || Some(p.id()) != t.root_id
+            || !st.marker.matches(n.as_ref())
+        {
+            return Err(stale());
+        }
+        Ok(inp)
+    }
+}
+impl Marker {
+    fn read(n: &InodeView) -> Option<Self> {
+        serde_json::from_slice(n.x_attr().ok()?.get(MARK)?).ok()
+    }
+    fn matches(&self, n: &InodeView) -> bool {
+        Self::read(n).as_ref() == Some(self)
+    }
+}
+
+impl MasterFilesystem {
+    pub fn begin_stage(&self, a: &Attempt) -> FsResult<i64> {
+        let mut d = self.fs_dir.write();
+        match self.check_attempt(&mut d, a)? {
+            Phase::Claimed => (),
+            Phase::Writing => return Ok(d.stage_path(a)?.get_last_inode().ok_or_else(stale)?.id()),
+            _ => return Err(stale()),
+        }
+        let t = d.trial()?;
+        let root = t.staging.clone();
+        let expected = t.root_id;
+        let now = LocalTime::mills() as i64;
+        let deadline = now.saturating_add(t.ttl_ms);
+        let mut opts = CreateFileOpts::with_create(false);
+        opts.replicas = 1;
+        opts.client_name = a.id.clone();
+        opts.block_size = t.mount.block_size();
+        if let Some(storage) = t.mount.info().storage_type {
+            opts.storage_policy.storage_type = storage;
+        }
+        let mut parent = raw(&d, &root)?;
+        if expected.is_none() && !parent.is_full() {
+            let mut dir = MkdirOpts::with_create(false);
+            dir.x_attr.insert(MARK.into(), b"root-v1".to_vec());
+            parent = d.mkdir(parent, dir)?;
+        }
+        let p = parent.get_last_inode().ok_or_else(stale)?;
+        if !p.is_stage_root() || expected.is_some_and(|id| p.id() != id) {
+            return Err(stale());
+        }
+        d.trial()?.root_id = Some(p.id());
+        let marker = Marker {
+            attempt: a.id.clone(),
+            target: a.object.target().into(),
+            parent: a.parent,
+            root: p.id(),
+            mount: a.object.mount_id(),
+            generation: a.object.generation(),
+            fingerprint: a.object.fingerprint().into(),
+            etag: a.object.etag().into(),
+            len: a.object.length(),
+            created: now,
+            deadline,
+        };
+        opts.x_attr.insert(
+            MARK.into(),
+            serde_json::to_vec(&marker).map_err(|_| stale())?,
+        );
+        let path = format!("{root}/{}", a.id);
+        let inp = raw(&d, &path)?;
+        if inp.is_full() {
+            return Err(stale());
+        }
+        let epoch = self.fill_epoch(&d)?;
+        d.trial()?
+            .attempts
+            .advance(Instant::now(), epoch, a, Phase::Writing)
+            .map_err(|_| stale())?;
+        let inode = d
+            .create_file(inp, opts)?
+            .get_last_inode()
+            .ok_or_else(stale)?
+            .id();
+        d.trial()?.current = Some(Stage {
+            path,
+            inode,
+            marker,
+        });
+        Ok(inode)
+    }
+}

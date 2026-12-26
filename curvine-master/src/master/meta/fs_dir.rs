@@ -981,7 +981,10 @@ impl FsDir {
             File(_) => Ok(vec![inode.to_file_status(inp.path())?]),
 
             Dir(d) => {
-                let iter = d.children_iter().collect();
+                let iter = d.children_iter();
+                #[cfg(feature = "read-through-poc")]
+                let iter = iter.filter(|n| !n.is_stage_root());
+                let iter = iter.collect();
                 let res = self.store.batched_get_inodes(inp, iter)?;
                 Ok(res)
             }
@@ -1024,7 +1027,19 @@ impl FsDir {
             }
 
             Dir(d) => {
+                #[cfg(not(feature = "read-through-poc"))]
                 let (children, has_more) = d.list_options(opts);
+                #[cfg(feature = "read-through-poc")]
+                let (children, has_more) = {
+                    let mut fetch = opts.clone();
+                    fetch.limit = opts.limit.map(|n| n.saturating_add(1));
+                    let (mut page, more) = d.list_options(&fetch);
+                    page.retain(|n| !n.is_stage_root());
+                    let limit = opts.limit.unwrap_or(usize::MAX);
+                    let trimmed = page.len() > limit;
+                    page.truncate(limit);
+                    (page, more || trimmed)
+                };
                 let statuses = self.store.batched_get_inodes(inp, children)?;
                 Ok(ListResult { statuses, has_more })
             }
@@ -1982,6 +1997,10 @@ impl FsDir {
             return Ok(false);
         };
 
+        #[cfg(feature = "read-through-poc")]
+        if self.check_stage_id(&inode).is_err() {
+            return Ok(false);
+        }
         let mut writers_before = Vec::new();
         let changed = match inode.as_file_mut() {
             Ok(file) => {
