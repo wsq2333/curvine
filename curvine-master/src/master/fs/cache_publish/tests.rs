@@ -15,6 +15,8 @@
 use super::*;
 use curvine_config::read_through::ReadPolicy;
 use curvine_proto::ReadThroughMiss;
+use curvine_runtime::runtime::RpcRuntime;
+use curvine_storage_local::{Dataset, FileLayout, VfsDataset};
 
 fn setup() -> (MasterFilesystem, EligibleMount) {
     let fs = super::super::tests::test_fs_with_conf("fill", |_| {});
@@ -29,7 +31,9 @@ fn setup_on(fs: MasterFilesystem) -> (MasterFilesystem, EligibleMount) {
         provider: Some(Provider::Opendal),
         block_size: Some(16 << 20),
         replicas: Some(1),
+        storage_type: Some(StorageType::Ssd),
         auto_cache: true,
+        ttl_action: TtlAction::Delete,
         ..Default::default()
     };
     let mount = ReadPolicy {
@@ -193,6 +197,17 @@ fn worker(fs: &MasterFilesystem) {
     w.capacity = 1 << 40;
     w.available = w.capacity;
     w.status = WorkerStatus::Live;
+    if fs.conf.read_cache_reservation_enabled {
+        w.prepare_read_cache_proof((
+            fs.master_monitor.term(),
+            fs.master_monitor
+                .follower_readiness_snapshot()
+                .leadership_epoch,
+        ));
+        assert!(w
+            .confirm_read_cache_credit(Some(1), None, 0, 3000, || "unused".into())
+            .is_none());
+    }
     fs.add_test_worker(w);
 }
 fn allocate(fs: &MasterFilesystem, a: &Attempt) -> Receipt {
@@ -296,10 +311,22 @@ fn read_through_no_replace_and_free_before_publish() {
 use crate::master::journal::{JournalEntry, JournalLoader};
 fn journal_case(
     ignore: bool,
-    verify: impl FnOnce(&MasterFilesystem, &Attempt, &JournalLoader, Vec<JournalEntry>),
+    verify: impl FnOnce(&MasterFilesystem, &Attempt, &JournalLoader, Vec<JournalEntry>, &VfsDataset),
 ) {
     Master::init_test_metrics();
-    let (conf, root) = JournalLoader::trial_conf("fill", ignore);
+    credit_case(ignore, false, verify)
+}
+fn credit_case(
+    ignore: bool,
+    enabled: bool,
+    verify: impl FnOnce(&MasterFilesystem, &Attempt, &JournalLoader, Vec<JournalEntry>, &VfsDataset),
+) {
+    Master::init_test_metrics();
+    let (mut conf, root) = JournalLoader::trial_conf("fill", ignore);
+    conf.master.read_cache_reservation_enabled = enabled;
+    conf.worker.dir_reserved = "0".into();
+    conf.worker.data_dir = vec![format!("[SSD:64MB]{}", root.join("worker").display())];
+    conf.worker.free_ratio = 0.0;
     {
         let js = JournalSystem::from_conf(&conf).unwrap();
         let fs = js.fs();
@@ -310,18 +337,41 @@ fn journal_case(
         worker(&fs);
         let a = claim(&fs, &m, 1);
         let r = allocate(&fs, &a);
+        // Exercise the actual file layout and its startup scan. The harness
+        // provides the stream and session instead of exposing a write RPC.
+        {
+            let mut disk = VfsDataset::from_conf("fill", &conf).unwrap();
+            let mut block = fs.allocate_stage_block(&a).unwrap().block;
+            block.len = r.contiguous;
+            let writing = disk.open_block(&block).unwrap();
+            assert!(!writing.is_final());
+            let (_, dir) = disk.layout_for(&writing).unwrap();
+            let path = FileLayout::block_path(&dir, &writing).unwrap();
+            std::fs::write(&path, (0..42u8).collect::<Vec<_>>()).unwrap();
+            std::fs::File::open(&path).unwrap().sync_all().unwrap();
+            let closed = disk.finalize_block(&block).unwrap();
+            assert!(closed.is_final());
+            assert_eq!(closed.len(), r.contiguous);
+            assert_eq!(closed.storage_type(), r.storage);
+        }
+        // Reopen the existing disk without formatting it.
+        conf.format_worker = false;
+        let disk = VfsDataset::from_conf("fill", &conf).unwrap();
+        assert!(disk.get_readable_block(r.block).unwrap().is_final());
         fs.seal_stage(&a, r).unwrap();
+        assert!(fs.new_cache_files.lock().files.is_empty());
         assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Unknown);
+        assert!(fs.new_cache_files.lock().files.is_empty());
         let entries = fs.fs_dir.read().take_entries();
         assert!(matches!(entries.last(), Some(JournalEntry::Rename(_))));
-        verify(&fs, &a, &js.journal_loader(), entries);
+        verify(&fs, &a, &js.journal_loader(), entries, &disk);
     }
     std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
 fn read_through_ack_requires_exact_applied_rename() {
     for ignore in [true, false] {
-        journal_case(ignore, |fs, a, loader, entries| {
+        journal_case(ignore, |fs, a, loader, entries, _disk| {
             let mut other = entries.last().unwrap().clone();
             if let JournalEntry::Rename(e) = &mut other {
                 e.op_id += 10
@@ -345,7 +395,7 @@ fn read_through_ack_requires_exact_applied_rename() {
 #[test]
 fn read_through_reopens_every_nonempty_log_cut() {
     use crate::master::meta::store::RocksInodeStore;
-    journal_case(false, |fs, a, _, entries| {
+    journal_case(false, |fs, a, _, entries, disk| {
         let inode = fs.file_status(a.object.target()).unwrap().id;
         let (conf, root) = JournalLoader::trial_conf("fill-replay", false);
         {
@@ -396,11 +446,37 @@ fn read_through_reopens_every_nonempty_log_cut() {
                                 .worker_id,
                             1
                         );
+                        let block = disk.get_readable_block(f.block_ids()[0]).unwrap();
+                        assert!(block.is_final());
+                        let (_, dir) = disk.layout_for(block).unwrap();
+                        let path = FileLayout::block_path(&dir, block).unwrap();
+                        assert_eq!(std::fs::read(path).unwrap(), (0..42u8).collect::<Vec<_>>());
                         cuts.push(if visible { 3 } else { 2 });
                     }
                 }
             }
             assert_eq!(cuts, [0, 1, 2, 3]);
+            // Replay UFS effects separately, as the journal consumer does.
+            // A local read-only cache mount makes any accidental write observable.
+            let origin = root.join("origin");
+            std::fs::create_dir(&origin).unwrap();
+            let sentinel = origin.join("object");
+            std::fs::write(&sentinel, b"original source").unwrap();
+            let info = MountOptions::builder()
+                .write_type(WriteType::CacheMode)
+                .access_mode(AccessMode::ReadOnly)
+                .build()
+                .to_info(9, "/cache", &format!("file://{}", origin.display()));
+            recovery
+                .mount_manager()
+                .unprotected_add_mount(info)
+                .unwrap();
+            let rt = conf.journal.create_runtime();
+            for entry in &entries {
+                rt.block_on(loader.ufs_loader().apply_entry(entry)).unwrap();
+                assert_eq!(std::fs::read(&sentinel).unwrap(), b"original source");
+                assert_eq!(std::fs::read_dir(&origin).unwrap().count(), 1);
+            }
             loader
                 .apply_fill_batch(
                     entries.len() as u64 + 1,
@@ -532,4 +608,206 @@ fn read_through_allocation_does_not_transfer_to_a_new_session() {
         .worker_session_id = "new".into();
     assert!(fs.allocate_stage_block(&a).is_err());
     assert_eq!(balance(&fs), 0);
+}
+
+fn beat(fs: &MasterFilesystem, seq: u64, ack: Option<&str>) -> Option<String> {
+    fs.worker_manager
+        .write()
+        .worker_map
+        .workers
+        .get_mut(&1)
+        .unwrap()
+        .confirm_read_cache_credit(Some(seq), ack, seq, 3000, || format!("proof-{seq}"))
+}
+#[test]
+fn read_through_optional_credit_follows_ack_and_is_revocable() {
+    for (enabled, free) in [(false, false), (true, false), (true, true)] {
+        credit_case(false, enabled, |fs, a, loader, entries, _disk| {
+            assert_eq!(balance(fs), 42);
+            assert!(beat(fs, 2, None).is_none());
+            loader.apply_fill_batch(1, 7, true, entries).unwrap();
+            assert_eq!(fs.publish_stage(a).unwrap(), Publication::Published);
+            assert_eq!(fs.publish_stage(a).unwrap(), Publication::AlreadyPublished);
+            assert_eq!(fs.new_cache_files.lock().files.len(), usize::from(enabled));
+            let proof = beat(fs, 3, None);
+            assert_eq!(proof.is_some(), enabled);
+            if free {
+                fs.free(a.object.target(), false).unwrap();
+            }
+            beat(fs, 2, proof.as_deref());
+            assert_eq!(balance(fs), 42);
+            beat(fs, 4, proof.as_deref());
+            beat(fs, 5, proof.as_deref());
+            assert_eq!(balance(fs), if enabled && !free { 0 } else { 42 });
+        });
+    }
+}
+#[test]
+fn read_through_late_ack_cannot_enroll_replacement_worker() {
+    credit_case(false, true, |fs, a, loader, entries, _disk| {
+        loader.apply_fill_batch(1, 7, true, entries).unwrap();
+        fs.worker_manager
+            .write()
+            .worker_map
+            .workers
+            .get_mut(&1)
+            .unwrap()
+            .worker_session_id = "replacement".into();
+        assert_eq!(fs.publish_stage(a).unwrap(), Publication::Stale);
+        assert!(fs.new_cache_files.lock().files.is_empty());
+        assert_eq!(balance(fs), 42);
+    });
+}
+
+#[test]
+fn read_through_uncertain_rename_freezes_the_trial() {
+    for after in [false, true] {
+        let fs = super::super::tests::test_fs_with_conf("uncertain", |c| c.journal.enable = true);
+        let (fs, m) = setup_on(fs);
+        worker(&fs);
+        let a = claim(&fs, &m, 1);
+        let r = allocate(&fs, &a);
+        fs.seal_stage(&a, r).unwrap();
+        let journal = fs.fs_dir.read().journal_writer.clone();
+        journal.take_entries();
+        *journal.cut.lock() = Some(after);
+        for _ in 0..2 {
+            assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Unknown);
+        }
+        assert_eq!(journal.take_entries().len(), usize::from(after));
+        assert_eq!(fs.file_status(a.object.target()).unwrap().len, 42);
+        assert!(fs.fill_generation().is_err());
+        assert!(fs.sweep_stages(None, 1).is_err());
+    }
+}
+
+#[test]
+fn read_through_add_block_after_store_failure_keeps_bound_credit() {
+    for after in [false, true] {
+        let fs =
+            super::super::tests::test_fs_with_conf("allocation-cut", |c| c.journal.enable = true);
+        let (fs, m) = setup_on(fs);
+        worker(&fs);
+        let a = claim(&fs, &m, 1);
+        let inode = fs.begin_stage(&a).unwrap();
+        let journal = fs.fs_dir.read().journal_writer.clone();
+        journal.take_entries();
+        *journal.cut.lock() = Some(after);
+        assert!(fs.allocate_stage_block(&a).is_err());
+        assert!(fs.allocate_stage_block(&a).is_err());
+        assert_eq!(journal.take_entries().len(), usize::from(after));
+        let n = fs
+            .fs_dir
+            .read()
+            .store
+            .get_inode(inode, None)
+            .unwrap()
+            .unwrap();
+        let ids = n.as_file_ref().unwrap().block_ids();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(balance(&fs), m.block_size());
+        assert_eq!(
+            fs.worker_manager
+                .read()
+                .get_worker(1)
+                .unwrap()
+                .scheduled_blocks[&ids[0]]
+                .1,
+            m.block_size()
+        );
+        assert!(fs.fill_generation().is_err());
+        assert!(!fs.exists(a.object.target()).unwrap());
+    }
+}
+
+#[test]
+fn read_through_free_races_publication_without_resurrection() {
+    use std::sync::Barrier;
+    let (fs, m) = setup();
+    worker(&fs);
+    for i in 1..=30 {
+        let a = claim(&fs, &m, i);
+        let r = allocate(&fs, &a);
+        fs.seal_stage(&a, r.clone()).unwrap();
+        let gate = Barrier::new(3);
+        let path = a.object.target();
+        std::thread::scope(|scope| {
+            let publisher = scope.spawn(|| {
+                gate.wait();
+                fs.publish_stage(&a).unwrap()
+            });
+            let reader = scope.spawn(|| {
+                gate.wait();
+                if let Ok(s) = fs.file_status(path) {
+                    assert_eq!(s.len, r.contiguous);
+                    if s.storage_policy.cv_exists() {
+                        assert!(s.storage_policy.both_exists());
+                        assert_eq!(s.storage_policy.ufs_mtime, r.ufs_mtime);
+                    } else {
+                        assert!(s.storage_policy.ufs_exists());
+                    }
+                }
+            });
+            gate.wait();
+            let freed = fs.free(path, false).is_ok();
+            let result = publisher.join().unwrap();
+            reader.join().unwrap();
+            assert_eq!(
+                result,
+                if freed {
+                    Publication::Unknown
+                } else {
+                    Publication::Stale
+                }
+            );
+            assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Stale);
+            if freed {
+                // Free retains a UFS-only placeholder. A retry must not repopulate it.
+                let status = fs.file_status(path).unwrap();
+                assert!(!status.storage_policy.cv_exists());
+                assert!(status.storage_policy.ufs_exists());
+                fs.delete(path, false).unwrap();
+            } else {
+                assert!(!fs.exists(path).unwrap());
+            }
+        });
+        drop(a);
+        fs.sweep_at(None, 64, i64::MAX).unwrap();
+        fs.worker_manager.write().deleted_block(1, r.block);
+        assert_eq!(balance(&fs), 0);
+    }
+}
+
+#[test]
+fn read_through_session_mount_and_epoch_fence_sealed_files() {
+    for cut in 0..3 {
+        let (fs, m) = setup();
+        worker(&fs);
+        let a = claim(&fs, &m, 1);
+        let r = allocate(&fs, &a);
+        fs.seal_stage(&a, r).unwrap();
+        match cut {
+            0 => {
+                let mut d = fs.fs_dir.write();
+                d.unprotected_unmount(9).unwrap();
+                d.unprotected_store_mount(m.info().clone()).unwrap();
+            }
+            1 => {
+                fs.master_monitor.set_term_for_test(42);
+                fs.master_monitor.set_applied_term_for_test(42);
+            }
+            _ => {
+                fs.worker_manager
+                    .write()
+                    .worker_map
+                    .workers
+                    .get_mut(&1)
+                    .unwrap()
+                    .worker_session_id = "replaced".into()
+            }
+        }
+        assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Stale);
+        assert!(!fs.exists(a.object.target()).unwrap());
+        assert_eq!(balance(&fs), 42);
+    }
 }

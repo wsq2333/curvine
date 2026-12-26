@@ -58,5 +58,6 @@ thiserror = { workspace = true }
 arc-swap = "1.7"
 
 [dev-dependencies]
+curvine-storage-local = { workspace = true }
 bincode = { workspace = true }
 tower = { workspace = true, features = ["util"] }

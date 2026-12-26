@@ -30,6 +30,8 @@ pub(crate) struct Trial {
     halted: bool,
     ttl_ms: i64,
     current: Option<Stage>,
+    tracker: Weak<Mutex<NewCacheFiles>>,
+    eligible: Option<i64>,
 }
 
 fn below(root: &str, path: &str) -> bool {
@@ -44,14 +46,14 @@ impl FsDir {
         if let Some(t) = self.fills.as_mut() {
             let root = &t.mount.info().cv_path;
             if below(root, path) || below(path, root) {
-                t.attempts.invalidate()
+                t.fence()
             }
         }
     }
     pub(crate) fn invalidate_mount(&mut self, id: u32, path: Option<&str>) {
         if let Some(t) = self.fills.as_mut() {
             if id == t.mount.info().mount_id {
-                t.attempts.invalidate();
+                t.fence();
                 return;
             }
         }
@@ -122,6 +124,8 @@ impl MasterFilesystem {
             halted: false,
             ttl_ms: i64::try_from(ttl.as_millis()).map_err(|_| stale())?,
             current: None,
+            tracker: Arc::downgrade(&self.new_cache_files),
+            eligible: None,
         }));
         Ok(())
     }
@@ -639,7 +643,18 @@ impl MasterFilesystem {
 
     pub fn publish_stage(&self, a: &Attempt) -> FsResult<Publication> {
         let mut d = self.fs_dir.write();
-        self.publish_stage_locked(&mut d, a)
+        let outcome = self.publish_stage_locked(&mut d, a)?;
+        if outcome == Publication::Published && self.conf.read_cache_reservation_enabled {
+            let completion = self.enroll_fill(&mut d, a).ok().flatten();
+            drop(d);
+            if let Some(c) = completion {
+                // The cache is already committed. An optional proof can only save credit.
+                if self.publish_cache_completion(c).is_err() {
+                    self.revoke_fill_credit(a);
+                }
+            }
+        }
+        Ok(outcome)
     }
 
     fn publish_stage_locked(&self, d: &mut FsDir, a: &Attempt) -> FsResult<Publication> {
@@ -779,5 +794,72 @@ impl MasterFilesystem {
         }
         d.trial()?.current.as_mut().ok_or_else(stale)?.block = Some(b.clone());
         Ok(b)
+    }
+}
+
+impl Trial {
+    fn revoke(&mut self) {
+        if let (Some(id), Some(tracker)) = (self.eligible.take(), self.tracker.upgrade()) {
+            tracker.lock().files.remove(&id);
+        }
+    }
+    fn fence(&mut self) {
+        self.revoke();
+        self.attempts.invalidate();
+    }
+}
+impl Drop for Trial {
+    fn drop(&mut self) {
+        self.revoke()
+    }
+}
+impl MasterFilesystem {
+    fn revoke_fill_credit(&self, a: &Attempt) {
+        if let Some(t) = self.fs_dir.write().fills.as_mut() {
+            if t.current.as_ref().is_some_and(|s| s.marker.attempt == a.id) {
+                t.revoke();
+            }
+        }
+    }
+    fn enroll_fill(&self, d: &mut FsDir, a: &Attempt) -> FsResult<Option<CacheCompletion>> {
+        if self.check_attempt(d, a)? != Phase::Confirmed {
+            return Ok(None);
+        }
+        let target = raw(d, a.object.target())?;
+        let n = target.get_last_inode().ok_or_else(stale)?;
+        let st = d
+            .fills
+            .as_ref()
+            .and_then(|t| t.current.as_ref())
+            .ok_or_else(stale)?;
+        st.verify_sealed(d, n.as_ref(), a)?;
+        let f = n.as_file_ref()?;
+        if f.storage_policy.ttl_action != TtlAction::Delete {
+            return Ok(None);
+        }
+        let block = f.blocks[0].id;
+        // Limit the experiment to one outstanding optimization. Revocation
+        // drops the lease only. It never changes the worker's reservation.
+        d.trial()?.revoke();
+        let events = {
+            let mut tracker = self.cache_creation_tracker();
+            if tracker.files.contains_key(&f.id) {
+                return Ok(None);
+            }
+            let events = tracker.insert(f.id);
+            if let Some(entry) = tracker.files.get_mut(&f.id) {
+                entry.closed = true;
+            }
+            events
+        };
+        if let Ok(metrics) = Master::get_metrics() {
+            metrics.read_cache_reservation.record(events)
+        }
+        d.trial()?.eligible = Some(f.id);
+        let mut completion = self.cache_completion(f);
+        if let Some(c) = completion.as_mut() {
+            c.fill = Some((a.worker, a.session.clone(), block))
+        }
+        Ok(completion)
     }
 }

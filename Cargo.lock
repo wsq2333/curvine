@@ -2562,6 +2562,7 @@ dependencies = [
  "curvine-rocksdb",
  "curvine-rpc",
  "curvine-runtime",
+ "curvine-storage-local",
  "curvine-sys",
  "curvine-transfer-client",
  "curvine-ufs-api",

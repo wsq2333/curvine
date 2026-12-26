@@ -301,6 +301,8 @@ struct NewCacheFile {
 
 /// Deferred publication must not keep eligibility alive after a mutation.
 struct CacheCompletion {
+    #[cfg(feature = "read-through-poc")]
+    fill: Option<(u32, String, i64)>,
     inode_id: i64,
     lease: Weak<()>,
     epoch: (u64, u64),
@@ -1247,6 +1249,8 @@ impl MasterFilesystem {
             return None;
         }
         Some(CacheCompletion {
+            #[cfg(feature = "read-through-poc")]
+            fill: None,
             inode_id: file.id,
             lease: Arc::downgrade(&entry.lease),
             epoch: tracker.term?,
@@ -1318,6 +1322,20 @@ impl MasterFilesystem {
             skipped();
             return Ok(());
         };
+        #[cfg(feature = "read-through-poc")]
+        if let Some((id, session, block)) = &completion.fill {
+            if wm
+                .get_worker(*id)
+                .is_none_or(|w| !w.is_live() || w.worker_session_id != *session)
+                || locations.len() != 1
+                || locations
+                    .get(block)
+                    .is_none_or(|v| v.len() != 1 || v[0].worker_id != *id)
+            {
+                skipped();
+                return Ok(());
+            }
+        }
         let mut prepared_workers = HashSet::new();
         for (block_id, locs) in locations {
             for loc in locs {
