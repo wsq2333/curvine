@@ -219,6 +219,8 @@ struct Stage {
     path: String,
     inode: i64,
     marker: Marker,
+    block: Option<LocatedBlock>,
+    sealed: Option<Receipt>,
 }
 
 fn raw(d: &FsDir, path: &str) -> FsResult<InodePath> {
@@ -318,6 +320,14 @@ impl MasterFilesystem {
         opts.replicas = 1;
         opts.client_name = a.id.clone();
         opts.block_size = t.mount.block_size();
+        if opts.block_size > InodeFile::MAX_BLOCK_SIZE
+            || a.object.length() <= 0
+            || a.object.length() > opts.block_size
+        {
+            return Err(stale());
+        }
+        opts.storage_policy.ttl_action = t.mount.info().ttl_action;
+        opts.storage_policy.ttl_ms = 0;
         if let Some(storage) = t.mount.info().storage_type {
             opts.storage_policy.storage_type = storage;
         }
@@ -368,6 +378,8 @@ impl MasterFilesystem {
             path,
             inode,
             marker,
+            block: None,
+            sealed: None,
         });
         Ok(inode)
     }
@@ -463,5 +475,194 @@ impl MasterFilesystem {
         }
         result?;
         Ok(outcome)
+    }
+}
+
+/// Trusted write-task completion, never a client supplied list of blocks.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub block: i64,
+    pub worker: u32,
+    pub session: String,
+    pub storage: StorageType,
+    pub offset: i64,
+    pub contiguous: i64,
+    pub eof: bool,
+    pub closed: bool,
+    pub etag: String,
+    pub ufs_mtime: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Publication {
+    Published,
+    AlreadyPublished,
+    Stale,
+    Conflict,
+    Unknown,
+}
+
+impl Stage {
+    fn check_receipt(&self, a: &Attempt, r: &Receipt) -> FsResult<()> {
+        let b = self.block.as_ref().ok_or_else(stale)?;
+        if b.id != r.block
+            || b.locs.len() != 1
+            || b.locs[0].worker_id != a.worker
+            || b.has_spdk
+            || r.worker != a.worker
+            || r.session != a.session
+            || r.storage != b.storage_type
+            || r.offset != 0
+            || !r.eof
+            || !r.closed
+            || r.contiguous != a.object.length()
+            || r.etag != a.object.etag()
+            || r.ufs_mtime <= 0
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+    fn verify_sealed(&self, d: &FsDir, n: &InodeView, a: &Attempt) -> FsResult<()> {
+        let r = self.sealed.as_ref().ok_or_else(stale)?;
+        self.check_receipt(a, r)?;
+        let f = n.as_file_ref()?;
+        if n.id() != self.inode
+            || !self.marker.matches(n)
+            || !f.is_complete()
+            || f.nlink() != 1
+            || f.block_ids() != [r.block]
+            || f.len != r.contiguous
+            || f.compute_len() != r.contiguous
+            || n.is_expired()?
+            || !f.storage_policy.both_exists()
+            || f.storage_policy.ufs_mtime != r.ufs_mtime
+        {
+            return Err(stale());
+        }
+        let locs = d.store.get_file_locations_with_inline(f)?;
+        if locs.get(&r.block).is_none_or(|v| {
+            v.len() != 1 || v[0].worker_id != a.worker || v[0].storage_type != r.storage
+        }) {
+            return Err(stale());
+        }
+        Ok(())
+    }
+}
+fn live(wm: &WorkerManager, a: &Attempt) -> FsResult<()> {
+    if wm
+        .get_worker(a.worker)
+        .is_none_or(|w| !w.is_live() || w.worker_session_id != a.session)
+    {
+        return Err(stale());
+    }
+    Ok(())
+}
+impl MasterFilesystem {
+    pub fn seal_stage(&self, a: &Attempt, r: Receipt) -> FsResult<()> {
+        let mut d = self.fs_dir.write();
+        let phase = self.check_attempt(&mut d, a)?;
+        let src = d.stage_path(a)?;
+        let mut n = src.get_last_inode().ok_or_else(stale)?;
+        let t = d.trial()?;
+        let st = t.current.as_ref().ok_or_else(stale)?;
+        st.check_receipt(a, &r)?;
+        let wm = self.worker_manager.read();
+        live(&wm, a)?;
+        if phase == Phase::Sealed && st.sealed.as_ref() == Some(&r) {
+            return Ok(());
+        }
+        let file = n.as_file_ref()?;
+        if phase != Phase::Writing
+            || file.nlink() != 1
+            || file.block_ids() != [r.block]
+            || file.is_complete()
+        {
+            return Err(stale());
+        }
+        let attrs = SetAttrOpts {
+            ufs_mtime: Some(r.ufs_mtime),
+            ttl_ms: Some(t.mount.info().ttl_ms),
+            ttl_action: Some(t.mount.info().ttl_action),
+            mtime: Some(LocalTime::mills() as i64),
+            ..Default::default()
+        };
+        let commit = CommitBlock {
+            block_id: r.block,
+            block_len: r.contiguous,
+            locations: vec![BlockLocation::new(r.worker, r.storage)],
+        };
+        d.complete_file(
+            src.path(),
+            &mut n,
+            r.contiguous,
+            vec![commit],
+            &a.id,
+            false,
+            Some(attrs),
+            None,
+        )?;
+        let epoch = self.fill_epoch(&d)?;
+        let t = d.trial()?;
+        t.current.as_mut().ok_or_else(stale)?.sealed = Some(r);
+        t.attempts
+            .advance(Instant::now(), epoch, a, Phase::Sealed)
+            .map_err(|_| stale())
+    }
+
+    pub fn publish_stage(&self, a: &Attempt) -> FsResult<Publication> {
+        let mut d = self.fs_dir.write();
+        self.publish_stage_locked(&mut d, a)
+    }
+
+    fn publish_stage_locked(&self, d: &mut FsDir, a: &Attempt) -> FsResult<Publication> {
+        use Publication::*;
+        let Ok(phase) = self.check_attempt(d, a) else {
+            return Ok(Stale);
+        };
+        let target = raw(d, a.object.target())?;
+        if target.get_inode(-2).is_none_or(|p| p.id() != a.parent) {
+            return Ok(Stale);
+        }
+        let st = d
+            .fills
+            .as_ref()
+            .and_then(|t| t.current.as_ref())
+            .ok_or_else(stale)?;
+        if st.marker.attempt != a.id {
+            return Ok(Stale);
+        }
+        if let Some(n) = target.get_last_inode() {
+            return Ok(if n.id() != st.inode {
+                Conflict
+            } else {
+                Unknown
+            });
+        }
+        if phase == Phase::Publishing {
+            return Ok(Unknown);
+        }
+        if phase != Phase::Sealed {
+            return Ok(Stale);
+        }
+        let src = d.stage_path(a)?;
+        let n = src.get_last_inode().ok_or_else(stale)?;
+        let wm = self.worker_manager.read();
+        if live(&wm, a).is_err() || st.verify_sealed(d, n.as_ref(), a).is_err() {
+            return Ok(Stale);
+        }
+        let epoch = self.fill_epoch(d)?;
+        if d.trial()?
+            .attempts
+            .advance(Instant::now(), epoch, a, Phase::Publishing)
+            .is_err()
+        {
+            return Ok(Stale);
+        }
+        // No public rename: both lookups, the final fence and the batch share one guard.
+        if d.rename(&src, &target, RenameFlags::NO_REPLACE).is_err() {
+            d.trial()?.attempts.invalidate();
+        }
+        Ok(Unknown)
     }
 }

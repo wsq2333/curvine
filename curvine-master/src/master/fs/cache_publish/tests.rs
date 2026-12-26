@@ -174,3 +174,128 @@ fn read_through_sweep_waits_for_exit_and_resumes_after_restart() {
     let a = claim(&fs, &m, 4);
     fs.begin_stage(&a).unwrap();
 }
+
+fn worker(fs: &MasterFilesystem) {
+    let mut w = WorkerInfo::new(
+        WorkerAddress {
+            worker_id: 1,
+            ..Default::default()
+        },
+        1,
+    );
+    w.worker_session_id = "s".into();
+    w.capacity = 1 << 40;
+    w.available = w.capacity;
+    w.status = WorkerStatus::Live;
+    fs.add_test_worker(w);
+}
+fn allocate(fs: &MasterFilesystem, a: &Attempt) -> Receipt {
+    fs.begin_stage(a).unwrap();
+    let mut d = fs.fs_dir.write();
+    let src = d.stage_path(a).unwrap();
+    let b = fs
+        .allocate_block(
+            &mut d,
+            src.path(),
+            src.get_last_inode().unwrap(),
+            ClientAddress::default(),
+            vec![],
+            vec![],
+            0,
+        )
+        .unwrap();
+    let receipt = Receipt {
+        block: b.id,
+        storage: b.storage_type,
+        worker: a.worker,
+        session: a.session.clone(),
+        offset: 0,
+        contiguous: a.object.length(),
+        eof: true,
+        closed: true,
+        etag: a.object.etag().into(),
+        ufs_mtime: 123,
+    };
+    d.trial().unwrap().current.as_mut().unwrap().block = Some(b);
+    receipt
+}
+#[test]
+fn read_through_seal_rejects_short_stale_or_unfinished_receipts() {
+    let (fs, m) = setup();
+    worker(&fs);
+    let a = claim(&fs, &m, 1);
+    let r = allocate(&fs, &a);
+    for bad in [
+        Receipt {
+            contiguous: 41,
+            ..r.clone()
+        },
+        Receipt {
+            eof: false,
+            ..r.clone()
+        },
+        Receipt {
+            closed: false,
+            ..r.clone()
+        },
+        Receipt {
+            etag: "old".into(),
+            ..r.clone()
+        },
+        Receipt {
+            session: "next".into(),
+            ..r.clone()
+        },
+        Receipt {
+            block: 0,
+            ..r.clone()
+        },
+        Receipt {
+            offset: 1,
+            ..r.clone()
+        },
+    ] {
+        assert!(fs.seal_stage(&a, bad).is_err());
+    }
+    fs.seal_stage(&a, r.clone()).unwrap();
+    fs.seal_stage(&a, r).unwrap();
+    assert!(!fs.exists(a.object.target()).unwrap());
+    for _ in 0..2 {
+        assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Unknown)
+    }
+    let status = fs.file_status(a.object.target()).unwrap();
+    assert_eq!(status.len, 42);
+    assert!(status.storage_policy.both_exists());
+    assert!(!status.x_attr.contains_key(MARK));
+    assert!(!fs.abort_stage(&a).unwrap());
+    fs.free(a.object.target(), false).unwrap();
+    assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Stale);
+}
+
+#[test]
+fn read_through_no_replace_and_free_before_publish() {
+    for conflict in [false, true] {
+        let (fs, m) = setup();
+        worker(&fs);
+        let a = claim(&fs, &m, 1);
+        let r = allocate(&fs, &a);
+        fs.seal_stage(&a, r).unwrap();
+        if conflict {
+            // Inject a pre-existing winner below the public write fence.
+            let winner = {
+                let mut d = fs.fs_dir.write();
+                let dst = raw(&d, a.object.target()).unwrap();
+                let inp = d
+                    .create_file(dst, CreateFileOpts::with_create(false))
+                    .unwrap();
+                d.file_status(&inp).unwrap()
+            };
+            assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Conflict);
+            assert_eq!(fs.file_status(a.object.target()).unwrap().id, winner.id);
+        } else {
+            assert!(fs.free(a.object.target(), false).is_err());
+            assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Stale);
+            assert!(!fs.exists(a.object.target()).unwrap());
+        }
+    }
+}
