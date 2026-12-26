@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use curvine_config::read_through::ReadObject;
 use curvine_fs_api::RpcCode;
 use curvine_io::DataSlice;
 use curvine_proto::{
@@ -36,8 +37,7 @@ pub enum ReadFailure {
 pub struct ReadChannel {
     frame: Option<RpcFrame>,
     ticket: Option<String>,
-    version: String,
-    length: i64,
+    object: ReadObject,
     offset: i64,
     id: i64,
     seq: i32,
@@ -51,15 +51,12 @@ impl ReadChannel {
     pub fn new(
         frame: RpcFrame,
         grant: ReadThroughGrant,
-        version: String,
-        length: i64,
+        object: ReadObject,
         chunk: u32,
         stall: Duration,
         deadline: Instant,
     ) -> Result<Self, ReadFailure> {
         if grant.ticket.is_empty()
-            || version.is_empty()
-            || length <= 0
             || !(1..=READ_THROUGH_MAX_FRAME).contains(&chunk)
             || stall.is_zero()
         {
@@ -68,8 +65,7 @@ impl ReadChannel {
         Ok(Self {
             frame: Some(frame),
             ticket: Some(grant.ticket),
-            version,
-            length,
+            object,
             offset: 0,
             id: curvine_runtime::common::Utils::req_id(),
             seq: 0,
@@ -79,11 +75,8 @@ impl ReadChannel {
             done: false,
         })
     }
-    pub fn version(&self) -> &str {
-        &self.version
-    }
-    pub fn length(&self) -> i64 {
-        self.length
+    pub fn object(&self) -> &ReadObject {
+        &self.object
     }
     pub fn offset(&self) -> i64 {
         self.offset
@@ -100,7 +93,7 @@ impl ReadChannel {
         if self.done {
             return Ok(DataSlice::Empty);
         }
-        let size = (self.length - self.offset).min(self.chunk as i64) as u32;
+        let size = (self.object.length() - self.offset).min(self.chunk as i64) as u32;
         self.exchange(size).await
     }
 
@@ -146,7 +139,7 @@ impl ReadChannel {
         .await
         .map_err(|_| ReadFailure::Unavailable)?
         .map_err(|_| ReadFailure::Unavailable)?;
-        let eof = size == 0 || self.offset + size as i64 == self.length;
+        let eof = size == 0 || self.offset + size as i64 == self.object.length();
         let data = check(
             response,
             self.id,
@@ -155,7 +148,7 @@ impl ReadChannel {
             self.offset,
             size,
             eof,
-            &self.version,
+            self.object.etag(),
         )?;
         self.offset += size as i64;
         self.seq = self.seq.checked_add(1).ok_or(ReadFailure::Invalid)?;

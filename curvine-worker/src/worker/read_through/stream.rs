@@ -15,6 +15,7 @@
 //! One Open and a sequence of pull requests on an exclusive connection.
 //! The caller must discard the connection after any error/cancellation.
 use super::EndpointBudget;
+use curvine_config::read_through::{EligibleMount, PinnedReader, ReadObject};
 use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{Reader, RpcCode};
 use curvine_io::DataSlice;
@@ -30,10 +31,28 @@ use tokio::time::{timeout, timeout_at, Instant};
 /// Constructed only by the trusted claim callback after resolving the
 /// server-side URI and verifying the opened object against the grant.
 pub struct Authorized<R, G> {
-    pub reader: R,
-    pub length: i64,
-    pub version: String,
-    pub lease: G,
+    reader: R,
+    object: ReadObject,
+    _lease: G,
+}
+
+impl<R: PinnedReader, G> Authorized<R, G> {
+    pub fn bind(
+        mount: &EligibleMount,
+        generation: u64,
+        object: ReadObject,
+        reader: R,
+        lease: G,
+    ) -> Result<Self, Outcome> {
+        if !object.matches(mount, generation, &reader) {
+            return Err(Outcome::RtDenied);
+        }
+        Ok(Self {
+            reader,
+            object,
+            _lease: lease,
+        })
+    }
 }
 
 fn invalid() -> FsError {
@@ -137,7 +156,7 @@ pub async fn serve_one<R: Reader, G, F: Future<Output = Result<Authorized<R, G>,
         return Ok(());
     };
     let mut obj = match timeout_at(deadline.min(Instant::now() + idle), claim(ticket)).await? {
-        Ok(v) if v.length == v.reader.len() && v.reader.pos() == 0 && !v.version.is_empty() => v,
+        Ok(v) => v,
         other => {
             let reason = match other {
                 Err(Outcome::RtBusy) => Outcome::RtBusy,
@@ -175,7 +194,7 @@ pub async fn serve_one<R: Reader, G, F: Future<Output = Result<Authorized<R, G>,
             return Ok(());
         }
         if (seq > 0 && req.request_status() != RequestStatus::Running)
-            || !cmd.valid_range(obj.length)
+            || !cmd.valid_range(obj.object.length())
         {
             return Err(invalid());
         }
@@ -185,7 +204,7 @@ pub async fn serve_one<R: Reader, G, F: Future<Output = Result<Authorized<R, G>,
         )
         .await??;
         let next = pos + cmd.size as i64;
-        let eof = next == obj.length;
+        let eof = next == obj.object.length();
         if eof {
             timeout_at(deadline, obj.reader.complete()).await??;
         }
@@ -193,7 +212,7 @@ pub async fn serve_one<R: Reader, G, F: Future<Output = Result<Authorized<R, G>,
             &req,
             Outcome::RtAccepted,
             pos,
-            (seq == 0).then(|| obj.version.clone()),
+            (seq == 0).then(|| obj.object.etag().to_owned()),
             eof,
             data,
         );

@@ -48,6 +48,7 @@ struct Counts {
     head: AtomicUsize,
     get: AtomicUsize,
     conditioned: AtomicUsize,
+    replaced: std::sync::atomic::AtomicBool,
 }
 
 async fn source(
@@ -62,8 +63,13 @@ async fn source(
         let data = data.clone();
         async move {
             let idx: usize = uri.path().rsplit('/').next().unwrap().parse().unwrap();
+            let current = if counts.replaced.load(Relaxed) {
+                "\"v2\""
+            } else {
+                TAG
+            };
             let mut response = Response::builder()
-                .header("etag", "\"v1\"")
+                .header("etag", current)
                 .header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
                 .header("accept-ranges", "bytes");
             if method == Method::HEAD {
@@ -80,7 +86,7 @@ async fn source(
             counts.get.fetch_add(1, Relaxed);
             if h.get("if-match").is_some_and(|v| v == TAG) {
                 counts.conditioned.fetch_add(1, Relaxed);
-                if idx == 9999 {
+                if idx == 9999 || current != TAG {
                     return response.status(412).body(Body::empty()).unwrap();
                 }
             }
@@ -123,7 +129,6 @@ async fn pinned(fs: &UfsFileSystem, path: &Path) -> curvine_unified_fs::UfsReade
         panic!("expected OpenDAL")
     };
     let reader = fs.open_read_through(path).await.unwrap();
-    assert_eq!(reader.pinned_etag(), Some(TAG));
     curvine_unified_fs::UfsReader::Opendal(reader)
 }
 
@@ -139,6 +144,128 @@ async fn read_through_rejects_replaced_object_on_stream_and_resume() {
         assert!(r.async_read(Some(32)).await.is_err());
     }
     assert_eq!(counts.conditioned.load(Relaxed), 2);
+    assert_eq!(counts.get.load(Relaxed), 2);
+    http.abort();
+}
+
+fn request(mount: &EligibleMount, target: &str, request_id: u64) -> Request {
+    Request {
+        request_id,
+        path: target.into(),
+        length: N as i64,
+        version: TAG.into(),
+        miss: ReadThroughMiss {
+            term: 1,
+            generation: 1,
+            mount_id: mount.info().mount_id,
+            fingerprint: mount.fingerprint().into(),
+            block_size: mount.block_size(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn read_through_checks_the_opened_object_on_both_sides() {
+    let counts = Arc::new(Counts::default());
+    let (url, http) = source(0, counts.clone(), Bytes::from(vec![0; N + 251])).await;
+    let fs = ufs(&url);
+    let mount = policy(ROOT);
+    let target = "/cache/1";
+    let p = plan(mount.clone(), target, N as i64, TAG);
+    let path = Path::new(p.object.source()).unwrap();
+    for bad in ["", "v1", "W/\"v1\"", "*"] {
+        assert!(ReadObject::resolve(&mount, 1, target, N as i64, bad).is_none());
+    }
+    let UfsFileSystem::Opendal(op) = &fs else {
+        unreachable!()
+    };
+    assert!(op
+        .open_read_through(&Path::new("s3://other/1").unwrap())
+        .await
+        .is_err());
+    assert_eq!(counts.head.load(Relaxed), 0);
+    let other = Path::new(format!("{ROOT}/2")).unwrap();
+    let wrong = pinned(&fs, &other).await;
+    assert!(Authorized::bind(&mount, 1, p.object.clone(), wrong, ()).is_err());
+    let mut fallback = ReadThroughReader::new(pinned(&fs, &other).await, p, async {
+        panic!("wrong fallback must not acquire")
+    });
+    assert!(fallback.fuse_read(0, 1).await.is_err());
+    let auth = view(&mount, target);
+    let book = Arc::new(Mutex::new(Grants::new(8, TIMEOUT).unwrap()));
+    let ticket = auth
+        .acquire(
+            &mut book.lock().unwrap(),
+            Clock::now(),
+            &request(&mount, target, 1),
+        )
+        .grant
+        .unwrap()
+        .ticket;
+    counts.replaced.store(true, Relaxed);
+    let obj = auth
+        .claim(&mut book.lock().unwrap(), Clock::now(), &ticket)
+        .unwrap();
+    let lease = Release(book.clone(), ticket);
+    let different = pinned(&fs, &path).await;
+    assert!(Authorized::bind(&mount, 1, obj, different, lease).is_err());
+    assert_eq!(counts.get.load(Relaxed), 0);
+    assert!(auth
+        .acquire(
+            &mut book.lock().unwrap(),
+            Clock::now(),
+            &request(&mount, target, 2)
+        )
+        .grant
+        .is_some());
+    http.abort();
+}
+
+#[tokio::test]
+async fn read_through_disconnect_cannot_splice_another_version() {
+    let counts = Arc::new(Counts::default());
+    let (url, http) = source(0, counts.clone(), Bytes::from(vec![7; N + 251])).await;
+    let fs = ufs(&url);
+    let p = plan(policy(ROOT), "/cache/1", N as i64, TAG);
+    let path = Path::new(p.object.source()).unwrap();
+    let direct = pinned(&fs, &path).await;
+    let (c, mut s) = pair().await;
+    let task = tokio::spawn(async move {
+        let req = s.receive().await.unwrap();
+        let frame = curvine_proto::ReadThroughFrame {
+            outcome: Outcome::RtAccepted as i32,
+            offset: 0,
+            eof: false,
+            version: Some(TAG.into()),
+        };
+        s.send(
+            MessageBuilder::success_with_header(&req, frame)
+                .data(curvine_io::DataSlice::Bytes(Bytes::from_static(b"abcd")))
+                .build(),
+        )
+        .await
+        .unwrap();
+    });
+    let ch = ReadChannel::new(
+        c,
+        ReadThroughGrant {
+            ticket: "once".into(),
+            ..Default::default()
+        },
+        p.object.clone(),
+        4,
+        TIMEOUT,
+        Instant::now() + TIMEOUT,
+    )
+    .unwrap();
+    let mut reader = ReadThroughReader::new(direct, p, async move { Ok(ch) });
+    assert_eq!(reader.fuse_read(0, 4).await.unwrap()[0].as_slice(), b"abcd");
+    task.await.unwrap();
+    counts.replaced.store(true, Relaxed);
+    assert!(reader.fuse_read(4, 4).await.is_err());
+    assert_eq!(reader.proxy_bytes(), 4);
+    assert_eq!(counts.get.load(Relaxed), 1);
+    assert_eq!(counts.conditioned.load(Relaxed), 1);
     http.abort();
 }
 
@@ -219,15 +346,12 @@ impl Bench {
                 TIMEOUT,
                 TIMEOUT,
                 |ticket| async {
-                    let path = auth.claim(&mut self.book.lock().unwrap(), Clock::now(), &ticket)?;
+                    let object =
+                        auth.claim(&mut self.book.lock().unwrap(), Clock::now(), &ticket)?;
                     let lease = Release(self.book.clone(), ticket);
+                    let path = Path::new(object.source()).unwrap();
                     let reader = pinned(&self.worker, &path).await;
-                    Ok(Authorized {
-                        reader,
-                        lease,
-                        length: N as i64,
-                        version: TAG.into(),
-                    })
+                    Authorized::bind(&self.mount, 1, object, reader, lease)
                 },
             )
             .await
@@ -262,9 +386,8 @@ impl Bench {
                 self.client.open_ufs(&path).await.unwrap()
             };
             let first = if mode == 'C' {
-                let mut p = plan(self.mount.clone());
-                p.version = TAG.into();
-                p.key = target.clone();
+                let mut p = plan(self.mount.clone(), &target, N as i64, TAG);
+                let object = p.object.clone();
                 p.probes = self.probes.clone();
                 p.acquire_timeout = TIMEOUT;
                 let control = &mut ctrl;
@@ -288,8 +411,7 @@ impl Bench {
                     ReadChannel::new(
                         frame,
                         grant,
-                        TAG.into(),
-                        N as i64,
+                        object,
                         256 << 10,
                         TIMEOUT,
                         Instant::now() + TIMEOUT,
@@ -382,6 +504,7 @@ fn read_through_foreground() {
                     let gets=counts.get.swap(0,Relaxed);
                     let count=all.len();
                     assert_eq!(gets,count);
+                    assert_eq!(counts.conditioned.swap(0,Relaxed), if mode=='C' {count} else {0});
                     println!("\nmeasure,{head_ms},{lanes},{round},{mode},{count},{elapsed},{f95},{f99},{t95},{t99},{heads},{gets}");
                 }
             }

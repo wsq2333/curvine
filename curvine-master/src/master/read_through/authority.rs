@@ -16,8 +16,7 @@
 //! No RPC registration until trusted identities and invalidation are available.
 use super::{Grants, Outcome, Request};
 use crate::master::MasterMonitor;
-use curvine_config::read_through::{EligibleMount, Route};
-use curvine_fs_api::Path;
+use curvine_config::read_through::{EligibleMount, ReadObject, Route};
 use curvine_proto::AcquireReadThroughResponse;
 use std::time::Instant;
 
@@ -42,24 +41,13 @@ pub fn serving_term(monitor: &MasterMonitor) -> Option<u64> {
 }
 
 impl ReadView<'_> {
-    fn resolve(&self, r: &Request) -> Result<Path, Outcome> {
+    fn resolve(&self, r: &Request) -> Result<ReadObject, Outcome> {
         let m = self.mount.info();
         let miss = &r.miss;
         if self.principal.is_none_or(str::is_empty)
             || r.path != self.target
             || m.mount_id != miss.mount_id
             || self.mount.fingerprint() != miss.fingerprint
-        {
-            return Err(Outcome::RtDenied);
-        }
-        let prefix = m.cv_path.trim_end_matches('/');
-        let relative = self
-            .target
-            .strip_prefix(prefix)
-            .and_then(|v| v.strip_prefix('/'))
-            .ok_or(Outcome::RtDenied)?;
-        if relative.split('/').any(|s| matches!(s, "" | "." | ".."))
-            || relative.contains(['%', '?', '#', '\\', '\0'])
         {
             return Err(Outcome::RtDenied);
         }
@@ -78,8 +66,14 @@ impl ReadView<'_> {
         if self.mount.route(self.length, 0, true) != Route::Proxy {
             return Err(Outcome::RtBypass);
         }
-        let target = Path::new(self.target).map_err(|_| Outcome::RtDenied)?;
-        m.get_ufs_path(&target).map_err(|_| Outcome::RtDenied)
+        ReadObject::resolve(
+            self.mount,
+            self.generation,
+            self.target,
+            self.length,
+            self.version,
+        )
+        .ok_or(Outcome::RtDenied)
     }
 
     pub fn acquire(
@@ -103,7 +97,12 @@ impl ReadView<'_> {
         }
     }
 
-    pub fn claim(&self, book: &mut Grants, now: Instant, ticket: &str) -> Result<Path, Outcome> {
+    pub fn claim(
+        &self,
+        book: &mut Grants,
+        now: Instant,
+        ticket: &str,
+    ) -> Result<ReadObject, Outcome> {
         let term = self.serving_term.ok_or(Outcome::RtStale)?;
         let req = book.claim(
             now,
@@ -113,7 +112,7 @@ impl ReadView<'_> {
             self.session,
             term,
         )?;
-        self.resolve(&req)
+        self.resolve(&req).inspect_err(|_| book.finish(ticket))
     }
 }
 
@@ -151,7 +150,7 @@ mod tests {
             mount: &mount,
             principal: Some("a"),
             target: "/cache/item",
-            version: "v1",
+            version: "\"v1\"",
             length: 42,
             cached: false,
             worker: 1,
@@ -160,7 +159,7 @@ mod tests {
         let mut r = Request {
             request_id: 1,
             path: v.target.into(),
-            version: "v1".into(),
+            version: "\"v1\"".into(),
             length: 42,
             miss: ReadThroughMiss {
                 term: 7,
@@ -186,12 +185,16 @@ mod tests {
         v.session = "s";
         v.generation += 1;
         assert!(matches!(v.claim(&mut b, now, &t), Err(Outcome::RtStale)));
-        b.finish(&t);
+        // A failed revalidation of a consumed ticket releases its target immediately.
         r.request_id = 2;
         r.miss.generation = v.generation;
         let t = v.acquire(&mut b, now, &r).grant.unwrap().ticket;
         let src = v.claim(&mut b, now, &t).unwrap();
-        assert_eq!(src.path(), "/root/item");
+        assert_eq!(src.source(), "s3://bucket/root/item");
+        assert_eq!(src.generation(), v.generation);
+        assert_eq!(src.etag(), v.version);
+        assert_eq!(src.length(), v.length);
+        assert_eq!(src.target(), v.target);
     }
 }
 

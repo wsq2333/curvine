@@ -14,7 +14,7 @@
 
 use curvine_client_core::block::read_through::ReadChannel;
 use curvine_config::{
-    read_through::{EligibleMount, ReadPolicy},
+    read_through::{EligibleMount, ReadObject, ReadPolicy},
     MasterConf,
 };
 use curvine_fs_api::{Path, Reader};
@@ -69,14 +69,15 @@ fn policy(root: &str) -> EligibleMount {
     .unwrap()
 }
 
-fn plan(mount: EligibleMount) -> ReadPlan {
+const FIXTURE: &str = "\"fixture\"";
+fn plan(mount: EligibleMount, target: &str, length: i64, etag: &str) -> ReadPlan {
     ReadPlan {
+        object: ReadObject::resolve(&mount, 1, target, length, etag).unwrap(),
         mount,
-        version: "v1".into(),
+        generation: 1,
         peer_supported: true,
-        key: "file".into(),
         probes: ProbeGate::new(16),
-        acquire_timeout: Duration::from_millis(2),
+        acquire_timeout: Duration::from_secs(1),
     }
 }
 
@@ -108,6 +109,7 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
         let (c, mut s) = pair().await;
         let budget = EndpointBudget::new(worker.clone(), 1, 4).unwrap();
         let upstream = fs.open_ufs(&path).await.unwrap();
+        let mount = policy(&uri);
         let task = tokio::spawn(async move {
             if case == "disconnect" {
                 let req = s.receive().await.unwrap();
@@ -117,7 +119,7 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
                         outcome: Outcome::RtAccepted as i32,
                         offset: 0,
                         eof: false,
-                        version: Some("v1".into()),
+                        version: Some(FIXTURE.into()),
                     },
                 )
                 .data(curvine_io::DataSlice::Bytes(bytes::Bytes::from_static(
@@ -147,25 +149,28 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
                     if case == "stall" {
                         tokio::time::sleep(Duration::from_millis(80)).await;
                     }
-                    Ok(Authorized {
-                        reader: upstream,
-                        length: if case == "short" { 13 } else { 12 },
-                        version: if case == "bad-version" { "v2" } else { "v1" }.into(),
-                        lease: (),
-                    })
+                    let length = if case == "short" { 13 } else { 12 };
+                    let etag = if case == "bad-version" {
+                        "\"v2\""
+                    } else {
+                        FIXTURE
+                    };
+                    let object =
+                        ReadObject::resolve(&mount, 1, "/cache/file", length, etag).unwrap();
+                    Authorized::bind(&mount, 1, object, upstream, ())
                 },
             )
             .await
         });
         let direct = fs.open_ufs(&path).await.unwrap();
+        let p = plan(policy(&uri), "/cache/file", 12, FIXTURE);
         let ch = ReadChannel::new(
             c,
             ReadThroughGrant {
                 ticket: "probe".into(),
                 ..Default::default()
             },
-            "v1".into(),
-            12,
+            p.object.clone(),
             4,
             if case == "stall" {
                 Duration::from_millis(10)
@@ -175,7 +180,7 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
             Instant::now() + Duration::from_secs(2),
         )
         .unwrap();
-        let mut r = ReadThroughReader::new(direct, plan(policy(&uri)), async move { Ok(ch) });
+        let mut r = ReadThroughReader::new(direct, p, async move { Ok(ch) });
         match case {
             "deny" | "bad-version" | "short" => assert!(r.fuse_read(0, 4).await.is_err()),
             "cancel" => {

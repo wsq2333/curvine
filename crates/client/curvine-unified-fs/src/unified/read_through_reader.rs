@@ -19,7 +19,7 @@ use crate::{
     UfsReader,
 };
 use curvine_client_core::block::read_through::{ReadChannel, ReadFailure};
-use curvine_config::read_through::{EligibleMount, Route};
+use curvine_config::read_through::{EligibleMount, PinnedReader, ReadObject, Route};
 use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{Path, Reader};
 use curvine_io::DataSlice;
@@ -30,11 +30,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+impl PinnedReader for UfsReader {
+    fn opened_etag(&self) -> Option<&str> {
+        match self {
+            #[cfg(feature = "opendal")]
+            Self::Opendal(r) => r.pinned_etag(),
+            // Only the immutable local fixture has a synthetic identity.
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Local(_) => Some("\"fixture\""),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+}
+
 pub struct ReadPlan {
     pub mount: EligibleMount,
-    pub version: String,
+    pub object: ReadObject,
+    pub generation: u64,
     pub peer_supported: bool,
-    pub key: String,
     pub probes: Arc<ProbeGate>,
     pub acquire_timeout: Duration,
 }
@@ -55,14 +69,7 @@ pub struct ReadThroughReader<F> {
 impl<F> ReadThroughReader<F> {
     /// The acquisition future must be lazy and bound to this mounted source.
     pub fn new(direct: UfsReader, plan: ReadPlan, acquire: F) -> Self {
-        let failed = match &direct {
-            #[cfg(feature = "opendal")]
-            UfsReader::Opendal(r) => r.pinned_etag() != Some(plan.version.as_str()),
-            // Local files are used by the isolated immutable fixture.
-            UfsReader::Local(_) => false,
-            #[cfg(any(feature = "cosn", feature = "oss-hdfs"))]
-            _ => true,
-        };
+        let failed = !plan.object.matches(&plan.mount, plan.generation, &direct);
         Self {
             direct,
             plan,
@@ -141,11 +148,12 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
         }
         if let Some(acquire) = self.acquire.take() {
             let p = &self.plan;
-            if p.version.is_empty()
-                || p.mount.route(self.len(), self.pos, p.peer_supported) != Route::Proxy
-            {
+            if p.mount.route(self.len(), self.pos, p.peer_supported) != Route::Proxy {
                 self.bypass();
-            } else if let Some(probe) = p.probes.try_start(p.key.clone(), Instant::now()) {
+            } else if let Some(probe) = p
+                .probes
+                .try_start(p.object.target().to_owned(), Instant::now())
+            {
                 self.probe = Some(probe);
                 // An interrupted authorization must never turn into a silent
                 // bypass on the next read.
@@ -153,11 +161,7 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
                 let result = tokio::time::timeout(p.acquire_timeout, acquire).await;
                 self.failed = false;
                 match result {
-                    Ok(Ok(ch))
-                        if ch.version() == p.version
-                            && ch.length() == self.len()
-                            && ch.offset() == 0 =>
-                    {
+                    Ok(Ok(ch)) if ch.object() == &p.object && ch.offset() == 0 => {
                         self.channel = Some(ch)
                     }
                     Ok(Ok(_)) => self.fail(ReadFailure::Invalid)?,
@@ -251,9 +255,9 @@ mod tests {
         .unwrap();
         let plan = || ReadPlan {
             mount: mount.clone(),
-            version: "v".into(),
+            object: ReadObject::resolve(&mount, 1, "/data/a", 6, "\"fixture\"").unwrap(),
+            generation: 1,
             peer_supported: true,
-            key: "a".into(),
             probes: ProbeGate::new(1),
             acquire_timeout: Duration::from_millis(10),
         };

@@ -433,6 +433,13 @@ pub struct OpendalReader {
 impl OpendalFileSystem {
     /// Opt-in only. Every sequential and resumed GET must match the open-time ETag.
     pub async fn open_read_through(&self, path: &Path) -> FsResult<OpendalReader> {
+        // OpenDAL's object key excludes the authority. Never open a key
+        // in a different bucket than the path in the descriptor.
+        if path.scheme() != Some(self.scheme.as_str())
+            || path.authority() != Some(self.bucket_or_container.as_str())
+        {
+            return err_box!("read-through operator does not match source");
+        }
         self.open_inner(path, true).await
     }
 

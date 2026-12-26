@@ -101,6 +101,102 @@ impl EligibleMount {
     }
 }
 
+/// Immutable description of the object resolved by a trusted mount view.
+/// This is not a bearer credential. The caller must verify authorization
+/// and the current session independently before using it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReadObject {
+    target: String,
+    source: String,
+    mount_id: u32,
+    fingerprint: String,
+    generation: u64,
+    length: i64,
+    etag: String,
+}
+
+/// Pin obtained from the actual open, never copied from the grant.
+pub trait PinnedReader: curvine_fs_api::Reader {
+    fn opened_etag(&self) -> Option<&str>;
+}
+
+impl ReadObject {
+    pub fn resolve(
+        mount: &EligibleMount,
+        generation: u64,
+        target: &str,
+        length: i64,
+        etag: &str,
+    ) -> Option<Self> {
+        let m = mount.info();
+        let prefix = m.cv_path.trim_end_matches('/');
+        let relative = target.strip_prefix(prefix)?.strip_prefix('/')?;
+        if relative.split('/').any(|s| matches!(s, "" | "." | ".."))
+            || relative.contains(['%', '?', '#', '\\', '\0'])
+            || mount.route(length, 0, true) != Route::Proxy
+            || !(3..=1024).contains(&etag.len())
+            || !etag.starts_with('"')
+            || !etag.ends_with('"')
+            || !etag.as_bytes()[1..etag.len() - 1]
+                .iter()
+                .all(|b| matches!(b, 0x21 | 0x23..=0x7e))
+        {
+            return None;
+        }
+        let path = curvine_fs_api::Path::new(target).ok()?;
+        if path.full_path() != target {
+            return None;
+        }
+        let source = m.get_ufs_path(&path).ok()?.clone_uri();
+        Some(Self {
+            target: target.into(),
+            source,
+            mount_id: m.mount_id,
+            fingerprint: mount.fingerprint().into(),
+            generation,
+            length,
+            etag: etag.into(),
+        })
+    }
+
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+    pub fn length(&self) -> i64 {
+        self.length
+    }
+    pub fn etag(&self) -> &str {
+        &self.etag
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn mount_id(&self) -> u32 {
+        self.mount_id
+    }
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub fn matches(
+        &self,
+        mount: &EligibleMount,
+        generation: u64,
+        reader: &impl PinnedReader,
+    ) -> bool {
+        self.mount_id == mount.info().mount_id
+            && self.fingerprint == mount.fingerprint()
+            && self.generation == generation
+            && reader.path().full_path() == self.source
+            && reader.len() == self.length
+            && reader.pos() == 0
+            && reader.opened_etag() == Some(self.etag.as_str())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
