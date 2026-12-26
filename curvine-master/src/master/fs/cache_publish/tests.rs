@@ -23,6 +23,12 @@ fn setup() -> (MasterFilesystem, EligibleMount) {
     setup_on(fs)
 }
 fn setup_on(fs: MasterFilesystem) -> (MasterFilesystem, EligibleMount) {
+    setup_storage(fs, Some(StorageType::Ssd))
+}
+fn setup_storage(
+    fs: MasterFilesystem,
+    storage_type: Option<StorageType>,
+) -> (MasterFilesystem, EligibleMount) {
     fs.mkdir("/cache", true).unwrap();
     let info = MountInfo {
         mount_id: 9,
@@ -31,7 +37,7 @@ fn setup_on(fs: MasterFilesystem) -> (MasterFilesystem, EligibleMount) {
         provider: Some(Provider::Opendal),
         block_size: Some(16 << 20),
         replicas: Some(1),
-        storage_type: Some(StorageType::Ssd),
+        storage_type,
         auto_cache: true,
         ttl_action: TtlAction::Delete,
         ..Default::default()
@@ -180,7 +186,7 @@ fn read_through_sweep_waits_for_exit_and_resumes_after_restart() {
     let old = fs.retire_fill_trial(1, "s").unwrap();
     let mut recovered = fresh_log();
     let mut rec = old
-        .recover_fill_trial(&recovered.js, &log.js.journal_loader())
+        .recover_fill_trial(recovered.js(), &log.js().journal_loader())
         .unwrap();
     let fs = &rec.fs;
     worker(fs);
@@ -353,7 +359,7 @@ fn credit_case(
         let (fs, m) = setup_on(fs);
         worker(&fs);
         let a = claim(&fs, &m, 1);
-        let r = allocate(&fs, &a);
+        let mut r = allocate(&fs, &a);
         // Exercise the actual file layout and its startup scan. The harness
         // provides the stream and session instead of exposing a write RPC.
         {
@@ -369,7 +375,7 @@ fn credit_case(
             let closed = disk.finalize_block(&block).unwrap();
             assert!(closed.is_final());
             assert_eq!(closed.len(), r.contiguous);
-            assert_eq!(closed.storage_type(), r.storage);
+            r.storage = closed.storage_type();
         }
         // Reopen the existing disk without formatting it.
         conf.format_worker = false;
@@ -382,6 +388,7 @@ fn credit_case(
         let entries = fs.fs_dir.read().take_entries();
         assert!(matches!(entries.last(), Some(JournalEntry::Rename(_))));
         verify(&fs, &a, &js.journal_loader(), entries, &disk);
+        js.shutdown();
     }
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -503,6 +510,7 @@ fn read_through_reopens_every_nonempty_log_cut() {
                 )
                 .unwrap();
             assert_eq!(reader.file_status(a.object.target()).unwrap().id, inode);
+            recovery.shutdown();
         }
         std::fs::remove_dir_all(root).unwrap();
     });
@@ -839,16 +847,24 @@ fn read_through_session_mount_and_epoch_fence_sealed_files() {
 }
 
 struct TrialLog {
-    js: JournalSystem,
+    js: Option<JournalSystem>,
     dir: std::path::PathBuf,
     index: u64,
 }
 impl Drop for TrialLog {
     fn drop(&mut self) {
+        // Drop of JournalSystem alone leaves its background apply loop
+        // holding RocksDB handles after the test directory is removed.
+        if let Some(js) = self.js.take() {
+            js.shutdown();
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 fn logged() -> (TrialLog, MasterFilesystem, EligibleMount) {
+    logged_storage(Some(StorageType::Ssd))
+}
+fn logged_storage(storage: Option<StorageType>) -> (TrialLog, MasterFilesystem, EligibleMount) {
     Master::init_test_metrics();
     let (conf, dir) = JournalLoader::trial_conf("stage-delete", false);
     let js = JournalSystem::from_conf(&conf).unwrap();
@@ -856,19 +872,30 @@ fn logged() -> (TrialLog, MasterFilesystem, EligibleMount) {
     fs.master_monitor.set_role_for_test(RoleState::Leader);
     fs.master_monitor.set_term_for_test(7);
     fs.master_monitor.set_applied_term_for_test(7);
-    let (fs, m) = setup_on(fs);
+    let (fs, m) = setup_storage(fs, storage);
     {
         let d = fs.fs_dir.read();
         d.journal_writer.log_mount(&d, m.info().clone()).unwrap();
     }
-    (TrialLog { js, dir, index: 0 }, fs, m)
+    (
+        TrialLog {
+            js: Some(js),
+            dir,
+            index: 0,
+        },
+        fs,
+        m,
+    )
 }
 impl TrialLog {
+    fn js(&self) -> &JournalSystem {
+        self.js.as_ref().unwrap()
+    }
     fn apply_ops(&mut self, ops: Vec<JournalEntry>) {
         self.index += 1;
-        self.js
+        self.js()
             .journal_loader()
-            .apply_fill_batch(self.index, self.js.master_monitor().term(), true, ops)
+            .apply_fill_batch(self.index, self.js().master_monitor().term(), true, ops)
             .unwrap();
     }
     fn apply(&mut self, fs: &MasterFilesystem) {
@@ -1016,7 +1043,11 @@ fn fresh_log() -> TrialLog {
     fs.master_monitor.set_role_for_test(RoleState::Leader);
     fs.master_monitor.set_term_for_test(8);
     fs.master_monitor.set_applied_term_for_test(8);
-    TrialLog { js, dir, index: 1 }
+    TrialLog {
+        js: Some(js),
+        dir,
+        index: 1,
+    }
 }
 
 fn disk_conf(root: &std::path::Path) -> curvine_config::ClusterConf {
@@ -1070,7 +1101,7 @@ fn read_through_recovery_replays_then_reopens_admission() {
         let retired = fs.retire_fill_trial(1, "s").unwrap();
         source.apply(&fs);
         let mut rec = retired
-            .recover_fill_trial(&fresh.js, &source.js.journal_loader())
+            .recover_fill_trial(fresh.js(), &source.js().journal_loader())
             .unwrap();
         assert!(rec.fs.fill_generation().is_err());
         assert!(rec.reconcile(&disk, i64::MAX).is_err());
@@ -1170,7 +1201,7 @@ fn read_through_recovery_fences_interrupted_metadata_and_stale_sessions() {
             source.apply(&fs);
             let mut fresh = fresh_log();
             let mut rec = retired
-                .recover_fill_trial(&fresh.js, &source.js.journal_loader())
+                .recover_fill_trial(fresh.js(), &source.js().journal_loader())
                 .unwrap();
             let disk = VfsDataset::from_conf("empty", &disk_conf(&source.dir)).unwrap();
             worker(&rec.fs);
@@ -1232,7 +1263,7 @@ fn read_through_recovery_ignores_uncommitted_tail_and_fences_old_term() {
     let old = fs.retire_fill_trial(1, "s").unwrap();
     let dst = fresh_log();
     let mut rec = old
-        .recover_fill_trial(&dst.js, &source.js.journal_loader())
+        .recover_fill_trial(dst.js(), &source.js().journal_loader())
         .unwrap();
     assert!(!rec.fs.exists("/cache/object").unwrap());
     worker(&rec.fs);
@@ -1264,7 +1295,7 @@ fn read_through_recovery_preserves_new_winner() {
     let mut rec = fs
         .retire_fill_trial(1, "s")
         .unwrap()
-        .recover_fill_trial(&dst.js, &source.js.journal_loader())
+        .recover_fill_trial(dst.js(), &source.js().journal_loader())
         .unwrap();
     worker(&rec.fs);
     let disk = VfsDataset::from_conf("winner", &disk_conf(&source.dir)).unwrap();
@@ -1422,4 +1453,145 @@ fn read_through_sweep_cursor_and_delete_do_not_displace_a_publication() {
     assert!(fs.fs_dir.read().take_entries().is_empty());
     assert_eq!(fs.publish_stage(&live).unwrap(), Publication::Published);
     assert_eq!(balance(&fs), 42);
+}
+
+#[test]
+fn read_through_local_media_requires_a_final_device() {
+    use StorageType::*;
+    for requested in [Disk, Ssd, Hdd, Mem, SpdkDisk, Ufs] {
+        for actual in [Disk, Ssd, Hdd, Mem, SpdkDisk, Ufs] {
+            assert_eq!(
+                accepts_fill_storage(requested, actual),
+                matches!(
+                    (requested, actual),
+                    (Disk, Ssd | Hdd) | (Ssd, Ssd) | (Hdd, Hdd)
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn read_through_disk_receipts_follow_finalized_media_through_replay() {
+    use StorageType::*;
+    for (policy, actual, len, ok) in [
+        (None, Ssd, 42, true),
+        (None, Hdd, 16 * MIB, true),
+        (Some(Ssd), Ssd, 42, true),
+        (Some(Hdd), Hdd, 42, true),
+        (Some(Ssd), Hdd, 42, false),
+        (Some(Hdd), Ssd, 42, false),
+    ] {
+        let (mut source, fs, m) = logged_storage(policy);
+        worker(&fs);
+        let a = claim_size(&fs, &m, 1, len);
+        let mut r = allocate(&fs, &a);
+        let mut block = fs.allocate_stage_block(&a).unwrap().block;
+        assert_eq!(block.storage_type, policy.unwrap_or_default());
+        block.len = len;
+        let mut conf = disk_conf(&source.dir);
+        conf.worker.data_dir = vec![format!(
+            "[{}:64MB]{}",
+            actual.as_str_name(),
+            source.dir.join("worker").display()
+        )];
+        {
+            let mut disk = VfsDataset::from_conf("media", &conf).unwrap();
+            r.storage = write_disk(&mut disk, &block);
+            assert_eq!(r.storage, actual);
+        }
+        conf.format_worker = false;
+        let mut disk = VfsDataset::from_conf("media", &conf).unwrap();
+        for storage in [Disk, Mem, SpdkDisk, Ufs] {
+            let mut bad = r.clone();
+            bad.storage = storage;
+            assert!(fs.seal_stage(&a, bad).is_err());
+        }
+        if !ok {
+            assert!(fs.seal_stage(&a, r.clone()).is_err());
+            assert!(!fs.exists(a.object.target()).unwrap());
+            assert!(fs.abort_stage(&a).unwrap());
+            drop(a);
+            source.dispatch(&fs, r.block);
+            disk.remove_block(&block).unwrap();
+            report_stage(&fs, r.block, false, BlockReportStatus::Deleted);
+            assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
+            assert_eq!(balance(&fs), 0);
+            continue;
+        }
+        fs.seal_stage(&a, r.clone()).unwrap();
+        assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Unknown);
+        source.apply(&fs);
+        assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Published);
+        drop(a);
+        let dst = fresh_log();
+        let mut rec = fs
+            .retire_fill_trial(1, "s")
+            .unwrap()
+            .recover_fill_trial(dst.js(), &source.js().journal_loader())
+            .unwrap();
+        // Check the persisted location before any inventory could repair it.
+        {
+            let d = rec.fs.fs_dir.read();
+            // get_last_inode returns a non-owning pointer into the resolved path.
+            let path = raw(&d, "/cache/object").unwrap();
+            let n = path.get_last_inode().unwrap();
+            let f = n.as_file_ref().unwrap();
+            assert_eq!(f.block_ids(), [r.block]);
+            let locs = d.get_locations(&f.blocks[0]).unwrap();
+            assert_eq!(locs.len(), 1);
+            assert_eq!(locs[0].storage_type, actual);
+        }
+        worker(&rec.fs);
+        assert_eq!(
+            rec.reconcile(&disk, i64::MAX).unwrap(),
+            Publication::Published
+        );
+        let meta = disk.get_readable_block(r.block).unwrap();
+        let (_, dir) = disk.layout_for(meta).unwrap();
+        assert_eq!(
+            std::fs::read(FileLayout::block_path(&dir, meta).unwrap()).unwrap(),
+            vec![13u8; len as usize]
+        );
+    }
+}
+
+#[test]
+fn read_through_disk_multiblock_miss_does_not_allocate() {
+    let (_log, fs, m) = logged_storage(None);
+    worker(&fs);
+    let len = m.block_size() + 1;
+    let term = fs.master_monitor.term();
+    let v = ReadView {
+        serving_term: Some(term),
+        generation: 1,
+        mount: &m,
+        principal: Some("reader"),
+        target: "/cache/large",
+        version: "\"v1\"",
+        length: len,
+        cached: false,
+        worker: 1,
+        session: "s",
+    };
+    let r = AcquireReadThroughRequest {
+        request_id: 1,
+        path: v.target.into(),
+        length: len,
+        version: v.version.into(),
+        miss: ReadThroughMiss {
+            term,
+            generation: 1,
+            mount_id: 9,
+            fingerprint: m.fingerprint().into(),
+            block_size: m.block_size(),
+        },
+    };
+    assert_eq!(
+        m.route(len, 0, true),
+        curvine_config::read_through::Route::MultiBlock
+    );
+    assert!(fs.claim_fill(&v, &r).is_err());
+    assert_eq!(balance(&fs), 0);
+    assert!(fs.fs_dir.read().fills.as_ref().unwrap().current.is_none());
 }

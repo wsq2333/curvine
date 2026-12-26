@@ -279,6 +279,10 @@ impl Recovery {
                         || f.storage_policy.ttl_ms != old.mount.info().ttl_ms
                         || !b.is_final()
                         || b.len() != m.len
+                        || !accepts_fill_storage(
+                            old.mount.info().storage_type.unwrap_or_default(),
+                            b.storage_type(),
+                        )
                         || !matches!(d.get_locations(&f.blocks[0])?.as_slice(),[loc] if loc.worker_id==old.worker && loc.storage_type==b.storage_type())
                         || raw(&d, &format!("{}/{}", t.staging, m.attempt))?.is_full()
                     {

@@ -526,7 +526,8 @@ impl MasterFilesystem {
         let generation = t.attempts.generation();
 
         Self::check_fill_mount(&d, &mount)?;
-        let parent = raw(&d, &root)?.get_last_inode().ok_or_else(stale)?;
+        let root_path = raw(&d, &root)?;
+        let parent = root_path.get_last_inode().ok_or_else(stale)?;
         if parent.id() != root_id || !parent.is_stage_root() {
             return Err(stale());
         }
@@ -739,6 +740,12 @@ pub enum Publication {
     Unknown,
 }
 
+// Disk is a placement request. Only the final local device type belongs in
+// a receipt. Never accept a cross-device fallback for an explicit policy.
+fn accepts_fill_storage(request: StorageType, actual: StorageType) -> bool {
+    matches!(actual, StorageType::Ssd | StorageType::Hdd)
+        && (request == StorageType::Disk || request == actual)
+}
 impl Stage {
     fn check_receipt(&self, a: &Attempt, r: &Receipt) -> FsResult<()> {
         let b = self.block.as_ref().ok_or_else(stale)?;
@@ -748,7 +755,7 @@ impl Stage {
             || b.has_spdk
             || r.worker != a.worker
             || r.session != a.session
-            || r.storage != b.storage_type
+            || !accepts_fill_storage(b.storage_type, r.storage)
             || r.offset != 0
             || !r.eof
             || !r.closed
@@ -982,7 +989,10 @@ impl MasterFilesystem {
             let wm = self.worker_manager.read();
             live(&wm, a)?;
             if wm.worker_map.workers.len() != 1
-                || f.storage_policy.storage_type == StorageType::SpdkDisk
+                || !matches!(
+                    f.storage_policy.storage_type,
+                    StorageType::Disk | StorageType::Ssd | StorageType::Hdd
+                )
             {
                 return Err(stale());
             }
