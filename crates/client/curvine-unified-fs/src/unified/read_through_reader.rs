@@ -98,9 +98,9 @@ impl<F> ReadThroughReader<F> {
         self.probe = None;
     }
 
-    fn fail(&mut self, reason: ReadFailure) -> FsResult<()> {
+    fn fail(&mut self, reason: ReadFailure, probe: Option<Probe>) -> FsResult<()> {
         if reason == ReadFailure::Busy {
-            if let Some(probe) = self.probe.take() {
+            if let Some(probe) = probe {
                 probe.busy(Instant::now(), Duration::from_millis(20))
             }
         }
@@ -145,15 +145,18 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
         if self.pos == self.len() {
             return Ok(DataSlice::Empty);
         }
+        // Only an idle reader between frames may retain a probe. Dropping
+        // this future must release it even if the reader stays alive.
+        let mut probe = self.probe.take();
         if let Some(acquire) = self.acquire.take() {
             let p = &self.plan;
             if p.mount.route(self.len(), self.pos, p.peer_supported) != Route::Proxy {
                 self.bypass();
-            } else if let Some(probe) = p
+            } else if let Some(permit) = p
                 .probes
                 .try_start(p.object.target().to_owned(), Instant::now())
             {
-                self.probe = Some(probe);
+                probe = Some(permit);
                 // An interrupted authorization must never turn into a silent
                 // bypass on the next read.
                 self.failure = Some(ReadFailure::Invalid);
@@ -163,9 +166,9 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
                     Ok(Ok(ch)) if ch.object() == &p.object && ch.offset() == 0 => {
                         self.channel = Some(ch)
                     }
-                    Ok(Ok(_)) => self.fail(ReadFailure::Invalid)?,
-                    Ok(Err(e)) => self.fail(e)?,
-                    Err(_) => self.fail(ReadFailure::Unavailable)?,
+                    Ok(Ok(_)) => self.fail(ReadFailure::Invalid, probe.take())?,
+                    Ok(Err(e)) => self.fail(e, probe.take())?,
+                    Err(_) => self.fail(ReadFailure::Unavailable, probe.take())?,
                 }
             } else {
                 self.bypass()
@@ -177,10 +180,13 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
             self.failure = None;
             match result {
                 Ok(chunk) => {
+                    if ch.offset() < ch.object().length() {
+                        self.probe = probe;
+                    }
                     self.served += chunk.len() as i64;
                     return Ok(chunk);
                 }
-                Err(e) => self.fail(e)?,
+                Err(e) => self.fail(e, probe.take())?,
             }
         }
         // Reposition using delivered bytes, not bytes prefetched by the proxy.
@@ -214,18 +220,21 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
     }
 
     async fn complete(&mut self) -> FsResult<()> {
+        // Reader::read_chunk can serve a buffered tail without read_chunk0.
+        // Invalidate both paths before the first cancellable operation.
+        self.failure.get_or_insert(ReadFailure::Invalid);
+        self.chunk = DataSlice::Empty;
+        self.acquire = None;
+        let mut probe = self.probe.take();
         let close = if let Some(ch) = &mut self.channel {
             match ch.close().await {
-                Err(reason) => self.fail(reason),
+                Err(reason) => self.fail(reason, probe.take()),
                 Ok(()) => Ok(()),
             }
         } else {
             Ok(())
         };
-        self.probe = None;
-        self.acquire = None;
-        self.failure.get_or_insert(ReadFailure::Invalid);
-        self.chunk = DataSlice::Empty;
+        drop(probe);
         let direct = self.direct.complete().await;
         close.and(direct)
     }

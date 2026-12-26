@@ -108,9 +108,102 @@ fn plan(mount: EligibleMount, target: &str, length: i64, etag: &str) -> ReadPlan
     }
 }
 
+async fn send_first_frame(peer: &mut RpcFrame) {
+    use curvine_rpc::handler::Frame;
+    let req = peer.receive().await.unwrap();
+    let msg = curvine_rpc::message::MessageBuilder::success_with_header(
+        &req,
+        curvine_proto::ReadThroughFrame {
+            outcome: Outcome::RtAccepted as i32,
+            offset: 0,
+            eof: false,
+            version: Some(FIXTURE.into()),
+        },
+    )
+    .data(curvine_io::DataSlice::Bytes(bytes::Bytes::from_static(
+        b"abcd",
+    )))
+    .build();
+    peer.send(msg).await.unwrap();
+}
+
+#[tokio::test]
+async fn read_through_cancel_releases_probe_with_reader_still_alive() {
+    use curvine_rpc::{handler::Frame, message::RequestStatus};
+    let root = std::env::temp_dir().join(curvine_runtime::common::Utils::uuid());
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("file");
+    std::fs::write(&file, b"abcdefgh").unwrap();
+    let mount = policy(&format!("file://{}", root.display()));
+    let fs = ReadThroughSource::new(mount.clone(), 1).unwrap();
+    for stage in ["acquire", "first", "next", "close"] {
+        let mut p = plan(mount.clone(), "/cache/file", 8, FIXTURE);
+        let gate = ProbeGate::new(1);
+        p.probes = gate.clone();
+        let key = p.object.target().to_owned();
+        let start = || gate.try_start(key.clone(), std::time::Instant::now());
+        let (c, mut peer) = worker_pair().await;
+        let ch = ReadChannel::new(
+            c,
+            fixture_grant(p.object.clone()),
+            4,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let (entered, barrier) = tokio::sync::oneshot::channel();
+        let mut r = ReadThroughReader::new(fs.open("/cache/file").await.unwrap(), p, async move {
+            if stage == "acquire" {
+                entered.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+            Ok(ch)
+        });
+        // Leave buffered bytes on Close, but exhaust the frame before Running.
+        if matches!(stage, "next" | "close") {
+            let n = if stage == "close" { 2 } else { 4 };
+            let (read, ()) = tokio::join!(r.fuse_read(0, n), send_first_frame(&mut peer));
+            assert_eq!(read.unwrap()[0].as_slice(), &b"abcd"[..n]);
+            assert!(start().is_none());
+        }
+        let pos = r.pos();
+        let pending = async {
+            if stage == "close" {
+                r.complete().await
+            } else {
+                r.fuse_read(pos, 2).await.map(|_| ())
+            }
+        };
+        // Drop only the outstanding operation after observing its exact boundary.
+        tokio::select! {
+            result = pending => panic!("{stage} completed prematurely: {result:?}"),
+            () = async {
+                if stage == "acquire" {
+                    barrier.await.unwrap();
+                } else {
+                    let expected = match stage {
+                        "first" => RequestStatus::Open,
+                        "next" => RequestStatus::Running,
+                        _ => RequestStatus::Complete,
+                    };
+                    assert_eq!(peer.receive().await.unwrap().request_status(), expected);
+                }
+                assert!(start().is_none());
+            } => {}
+        }
+        let replacement = start().unwrap_or_else(|| panic!("{stage} leaked its probe"));
+        assert!(r.fuse_read(pos, 2).await.is_err(), "{stage}");
+        drop(r);
+        assert!(start().is_none());
+        drop(replacement);
+        assert!(start().is_some());
+    }
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
 #[tokio::test]
 async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
-    use curvine_rpc::handler::Frame;
     let root = std::env::temp_dir().join(curvine_runtime::common::Utils::uuid());
     std::fs::create_dir(&root).unwrap();
     let file = root.join("file");
@@ -139,23 +232,10 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
         let budget = EndpointBudget::new(worker.clone(), 1, 4).unwrap();
         let upstream = fs.open("/cache/file").await.unwrap();
         let mount = policy(&uri);
+        let (claimed, claim_started) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             if case == "disconnect" {
-                let req = s.receive().await.unwrap();
-                let msg = curvine_rpc::message::MessageBuilder::success_with_header(
-                    &req,
-                    curvine_proto::ReadThroughFrame {
-                        outcome: Outcome::RtAccepted as i32,
-                        offset: 0,
-                        eof: false,
-                        version: Some(FIXTURE.into()),
-                    },
-                )
-                .data(curvine_io::DataSlice::Bytes(bytes::Bytes::from_static(
-                    b"abcd",
-                )))
-                .build();
-                s.send(msg).await.unwrap();
+                send_first_frame(&mut s).await;
                 return Ok(());
             }
             serve_one(
@@ -177,6 +257,7 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
                         _ => (),
                     }
                     if case == "cancel" {
+                        claimed.send(()).unwrap();
                         std::future::pending::<()>().await;
                     }
                     if case == "stall" {
@@ -197,6 +278,8 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
         });
         let direct = fs.open("/cache/file").await.unwrap();
         let p = plan(policy(&uri), "/cache/file", 12, FIXTURE);
+        let gate = p.probes.clone();
+        let key = p.object.target().to_owned();
         let ch = ReadChannel::new(
             c,
             fixture_grant(p.object.clone()),
@@ -223,12 +306,17 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
                 assert_eq!(r.proxy_bytes(), 0);
             }
             "cancel" => {
-                let result =
-                    tokio::time::timeout(Duration::from_millis(30), r.fuse_read(0, 4)).await;
-                assert!(result.is_err());
+                tokio::select! {
+                    _ = r.fuse_read(0, 4) => panic!("expected a pending claim"),
+                    started = claim_started => started.unwrap(),
+                }
                 assert!(r.fuse_read(0, 4).await.is_err());
-                task.abort();
-                assert!(task.await.unwrap_err().is_cancelled());
+                // Let the Worker's own claim deadline reclaim both budgets.
+                assert!(tokio::time::timeout(Duration::from_secs(3), task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err());
                 assert_eq!(worker.load().sessions, 0);
                 assert_eq!(worker.load().bytes, 0);
                 continue;
@@ -267,6 +355,9 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
                     }
                 );
             }
+        }
+        if case == "eof" {
+            assert!(gate.try_start(key, std::time::Instant::now()).is_some());
         }
         r.complete().await.unwrap();
         drop(r);
