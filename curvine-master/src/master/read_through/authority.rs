@@ -189,7 +189,14 @@ mod tests {
         r.request_id = 2;
         r.miss.generation = v.generation;
         let t = v.acquire(&mut b, now, &r).grant.unwrap().ticket;
+        v.serving_term = Some(8);
+        assert!(matches!(v.claim(&mut b, now, &t), Err(Outcome::RtStale)));
+        b.finish(&t);
+        r.miss.term = 8;
+        r.request_id = 3;
+        let t = v.acquire(&mut b, now, &r).grant.unwrap().ticket;
         let src = v.claim(&mut b, now, &t).unwrap();
+        assert!(matches!(v.claim(&mut b, now, &t), Err(Outcome::RtStale)));
         assert_eq!(src.source(), "s3://bucket/root/item");
         assert_eq!(src.generation(), v.generation);
         assert_eq!(src.etag(), v.version);

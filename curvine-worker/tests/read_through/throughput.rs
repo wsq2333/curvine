@@ -229,7 +229,7 @@ async fn read_through_disconnect_cannot_splice_another_version() {
     let p = plan(policy(ROOT), "/cache/1", N as i64, TAG);
     let path = Path::new(p.object.source()).unwrap();
     let direct = pinned(&fs, &path).await;
-    let (c, mut s) = pair().await;
+    let (c, mut s) = worker_pair().await;
     let task = tokio::spawn(async move {
         let req = s.receive().await.unwrap();
         let frame = curvine_proto::ReadThroughFrame {
@@ -248,11 +248,7 @@ async fn read_through_disconnect_cannot_splice_another_version() {
     });
     let ch = ReadChannel::new(
         c,
-        ReadThroughGrant {
-            ticket: "once".into(),
-            ..Default::default()
-        },
-        p.object.clone(),
+        fixture_grant(p.object.clone()),
         4,
         TIMEOUT,
         Instant::now() + TIMEOUT,
@@ -368,7 +364,7 @@ impl Bench {
     ) -> Vec<(u64, u64)> {
         let (ctrl, m) = pair().await;
         let mut ctrl = Some(ctrl);
-        let (mut frame, w) = pair().await;
+        let (mut frame, w) = worker_pair().await;
         let server = (mode == 'C').then(|| tokio::spawn(self.clone().servers(m, w, ids.clone())));
         let mut hints = self.hints.clone();
         let mut drain = hints.isolated_read_hints();
@@ -406,16 +402,8 @@ impl Bench {
                             block_size: mount.block_size(),
                         },
                     };
-                    let grant = request_grant(control, req).await?;
-                    assert_eq!((grant.worker, grant.session.as_str()), (1, "local"));
-                    ReadChannel::new(
-                        frame,
-                        grant,
-                        object,
-                        256 << 10,
-                        TIMEOUT,
-                        Instant::now() + TIMEOUT,
-                    )
+                    let grant = request_grant(control, req, object).await?;
+                    ReadChannel::new(frame, grant, 256 << 10, TIMEOUT, Instant::now() + TIMEOUT)
                 };
                 let mut reader = ReadThroughReader::new(direct, p, acquire);
                 let first = read(&mut reader, start, expected).await;

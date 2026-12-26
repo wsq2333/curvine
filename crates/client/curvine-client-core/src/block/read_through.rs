@@ -32,10 +32,81 @@ pub enum ReadFailure {
     Invalid,
 }
 
+/// A checked Leader reply and the original object are moved together. The
+/// caller cannot substitute a different object after authorization.
+pub struct GrantedRead {
+    grant: ReadThroughGrant,
+    object: ReadObject,
+}
+
+impl GrantedRead {
+    #[cfg(feature = "test-util")]
+    pub fn fixture(grant: ReadThroughGrant, object: ReadObject) -> Self {
+        Self { grant, object }
+    }
+}
+
+struct WorkerIdentity {
+    worker: u32,
+    session: String,
+    term: u64,
+}
+
+/// Identity belongs to this exact transport. Returning it to the idle pool
+/// preserves the binding. Replacing the socket always discards the binding.
+pub struct WorkerConnection {
+    frame: RpcFrame,
+    identity: Option<WorkerIdentity>,
+}
+
+impl WorkerConnection {
+    /// No production authenticator yet. A TCP address, version handshake
+    /// or a worker's own assertion cannot authorize ticket transmission.
+    pub fn unverified(frame: RpcFrame) -> Self {
+        Self {
+            frame,
+            identity: None,
+        }
+    }
+
+    /// Isolated tests only. The harness owns both ends from creation.
+    #[cfg(feature = "test-util")]
+    pub fn fixture(
+        frame: RpcFrame,
+        peer: &RpcFrame,
+        worker: u32,
+        session: &str,
+        term: u64,
+    ) -> Self {
+        let local = frame.io().local_addr().unwrap();
+        let remote = frame.io().peer_addr().unwrap();
+        assert!(local.ip().is_loopback() && remote.ip().is_loopback());
+        assert_eq!(local, peer.io().peer_addr().unwrap());
+        assert_eq!(remote, peer.io().local_addr().unwrap());
+        Self {
+            frame,
+            identity: Some(WorkerIdentity {
+                worker,
+                session: session.into(),
+                term,
+            }),
+        }
+    }
+
+    fn permits(&self, grant: &ReadThroughGrant) -> bool {
+        self.identity.as_ref().is_some_and(|id| {
+            !id.session.is_empty()
+                && id.worker == grant.worker
+                && id.session == grant.session
+                && id.term == grant.term
+        })
+    }
+}
+
 /// Exclusive owner. Moving the frame out before awaiting prevents reuse
 /// after cancellation or a partially consumed wire frame.
 pub struct ReadChannel {
-    frame: Option<RpcFrame>,
+    frame: Option<WorkerConnection>,
     ticket: Option<String>,
     object: ReadObject,
     offset: i64,
@@ -49,13 +120,16 @@ pub struct ReadChannel {
 
 impl ReadChannel {
     pub fn new(
-        frame: RpcFrame,
-        grant: ReadThroughGrant,
-        object: ReadObject,
+        frame: WorkerConnection,
+        granted: GrantedRead,
         chunk: u32,
         stall: Duration,
         deadline: Instant,
     ) -> Result<Self, ReadFailure> {
+        let GrantedRead { grant, object } = granted;
+        if !frame.permits(&grant) {
+            return Err(ReadFailure::Denied);
+        }
         if grant.ticket.is_empty()
             || !(1..=READ_THROUGH_MAX_FRAME).contains(&chunk)
             || stall.is_zero()
@@ -81,7 +155,7 @@ impl ReadChannel {
     pub fn offset(&self) -> i64 {
         self.offset
     }
-    pub fn into_idle(self) -> Option<RpcFrame> {
+    pub fn into_idle(self) -> Option<WorkerConnection> {
         if self.done {
             self.frame
         } else {
@@ -133,8 +207,8 @@ impl ReadChannel {
             return Err(ReadFailure::Unavailable);
         }
         let response = timeout_at(deadline, async {
-            frame.send(request).await?;
-            frame.receive().await
+            frame.frame.send(request).await?;
+            frame.frame.receive().await
         })
         .await
         .map_err(|_| ReadFailure::Unavailable)?
@@ -234,7 +308,17 @@ fn read_through_rejects_mismatched_replies() {
 pub async fn acquire(
     slot: &mut Option<RpcFrame>,
     req: curvine_proto::AcquireReadThroughRequest,
-) -> Result<ReadThroughGrant, ReadFailure> {
+    object: ReadObject,
+) -> Result<GrantedRead, ReadFailure> {
+    if req.path != object.target()
+        || req.version != object.etag()
+        || req.length != object.length()
+        || req.miss.mount_id != object.mount_id()
+        || req.miss.generation != object.generation()
+        || req.miss.fingerprint != object.fingerprint()
+    {
+        return Err(ReadFailure::Invalid);
+    }
     let mut frame = slot.take().ok_or(ReadFailure::Unavailable)?;
     let term = req.miss.term;
     let msg = MessageBuilder::new_rpc(RpcCode::AcquireReadThrough)
@@ -268,7 +352,7 @@ pub async fn acquire(
         .map_err(|_| ReadFailure::Invalid)?;
     let grant = check_grant(reply, term)?;
     *slot = Some(frame);
-    Ok(grant)
+    Ok(GrantedRead { grant, object })
 }
 
 fn check_grant(
