@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "read-through-poc")]
+#[path = "cache_publish.rs"]
+pub mod cache_publish;
 use crate::master::fs::context::ValidateAddBlock;
 use crate::master::fs::follower_block_report::{
     DeferredBlockReport, FollowerBlockReportState, MAX_DEFERRED_FOLLOWER_REPORTS,
@@ -700,6 +703,8 @@ impl MasterFilesystem {
             )));
         }
 
+        #[cfg(feature = "read-through-poc")]
+        fs_dir.invalidate_fill(inp.canonical_path());
         // Entries already inside /.Trash are always purged permanently, so the
         // bin cannot be used to hide data from a purge.
         let in_trash = trash::is_trash_path(inp.path());
@@ -1086,6 +1091,8 @@ impl MasterFilesystem {
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::check_not_reserved_path(inp.path())?;
 
+        #[cfg(feature = "read-through-poc")]
+        fs_dir.invalidate_fill(inp.canonical_path());
         let mut free_res = fs_dir.free(&inp, recursive)?;
         drop(fs_dir);
 
@@ -1169,6 +1176,11 @@ impl MasterFilesystem {
         // destination path.
         if !flags.exchange_mode() {
             self.check_path_length(dst_canonical)?;
+        }
+        #[cfg(feature = "read-through-poc")]
+        {
+            fs_dir.invalidate_fill(src_canonical);
+            fs_dir.invalidate_fill(dst_canonical);
         }
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
             self.remove_worker_blocks(&del_res);
@@ -5038,7 +5050,10 @@ mod tests {
         test_fs_with_conf(name, |_| {})
     }
 
-    fn test_fs_with_conf(name: &str, adjust: impl FnOnce(&mut ClusterConf)) -> MasterFilesystem {
+    pub(super) fn test_fs_with_conf(
+        name: &str,
+        adjust: impl FnOnce(&mut ClusterConf),
+    ) -> MasterFilesystem {
         Master::init_test_metrics();
         let mut conf = ClusterConf::format();
         conf.testing = true;

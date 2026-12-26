@@ -44,6 +44,8 @@ pub use self::master_filesystem::{
     BlockReportResult, CompleteFileOptions, DeleteMode, MasterFilesystem, ReapClaim, ReapStep,
     SessionSummary,
 };
+#[cfg(feature = "read-through-poc")]
+pub use master_filesystem::cache_publish;
 
 mod delete_result;
 pub use self::delete_result::DeleteResult;

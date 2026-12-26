@@ -41,6 +41,8 @@ const MODE_SETGID: u32 = 0o2000;
 
 /// Note: The modification operation uses &mut self, which is a necessary improvement. We use the unsafe API to perform modifications.
 pub struct FsDir {
+    #[cfg(feature = "read-through-poc")]
+    pub(crate) fills: Option<Box<crate::master::fs::cache_publish::Trial>>,
     pub(crate) root_dir: InodeView,
     pub(crate) inode_id: InodeId,
     pub(crate) store: InodeStore,
@@ -142,6 +144,8 @@ impl FsDir {
         let (last_inode_id, root_dir) = state.create_blank_tree()?;
 
         let fs_dir = Self {
+            #[cfg(feature = "read-through-poc")]
+            fills: None,
             root_dir,
             inode_id: InodeId::new(),
             store: state,
@@ -1465,6 +1469,8 @@ impl FsDir {
     }
 
     pub fn store_mount(&mut self, info: MountInfo, send_log: bool) -> FsResult<()> {
+        #[cfg(feature = "read-through-poc")]
+        self.invalidate_mount(info.mount_id, Some(&info.cv_path));
         self.store.store.add_mountpoint(info.mount_id, &info)?;
 
         if send_log {
@@ -1485,6 +1491,12 @@ impl FsDir {
     }
 
     pub fn store_bind_mount(&mut self, info: MountInfo, send_log: bool) -> FsResult<()> {
+        #[cfg(feature = "read-through-poc")]
+        if let Some(source) = info.bind_of {
+            self.invalidate_mount(source, None);
+        }
+        #[cfg(feature = "read-through-poc")]
+        self.invalidate_mount(info.mount_id, Some(&info.cv_path));
         self.store.store.add_mountpoint(info.mount_id, &info)?;
 
         if send_log {
@@ -1503,17 +1515,27 @@ impl FsDir {
     }
 
     pub fn unprotected_store_mount(&mut self, info: MountInfo) -> FsResult<()> {
+        #[cfg(feature = "read-through-poc")]
+        self.invalidate_mount(info.mount_id, Some(&info.cv_path));
         self.store.store.add_mountpoint(info.mount_id, &info)?;
         Ok(())
     }
 
     pub fn unprotected_store_bind_mount(&mut self, info: MountInfo) -> FsResult<()> {
+        #[cfg(feature = "read-through-poc")]
+        if let Some(source) = info.bind_of {
+            self.invalidate_mount(source, None);
+        }
+        #[cfg(feature = "read-through-poc")]
+        self.invalidate_mount(info.mount_id, Some(&info.cv_path));
         self.store.store.add_mountpoint(info.mount_id, &info)?;
         Ok(())
     }
 
     pub fn unmount(&mut self, id: u32) -> FsResult<()> {
         let info = self.store.get_mount_point(id)?;
+        #[cfg(feature = "read-through-poc")]
+        self.invalidate_mount(id, None);
         self.store.store.remove_mountpoint(id)?;
         if let Err(err) = self.journal_writer.log_unmount(self, id) {
             // Journal failed: put the row back so memory and RocksDB agree.
@@ -1531,6 +1553,8 @@ impl FsDir {
     }
 
     pub fn unprotected_unmount(&mut self, id: u32) -> FsResult<()> {
+        #[cfg(feature = "read-through-poc")]
+        self.invalidate_mount(id, None);
         self.store.store.remove_mountpoint(id)?;
         Ok(())
     }
