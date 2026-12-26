@@ -1451,7 +1451,37 @@ fn read_through_admission_reclaims_slots_and_keeps_bounded_replay() {
     };
     let now = Instant::now();
     let ttl = Duration::from_secs(30);
-    let mut a = Attempts::new(epoch, 1, TRIAL_LIMIT, ttl).unwrap();
+    // Drive the real admission budget with a controlled clock, independent
+    // of the cap on staged files. No throughput claim is made here.
+    let mut burst = Attempts::new(epoch, 1, REPLAY_LIMIT, ttl).unwrap();
+    for id in 1..=30_000 {
+        r.request_id = id;
+        let at = now + Duration::from_millis(id - 1);
+        drop(burst.acquire(at, &v, &r, 1).unwrap());
+    }
+    r.request_id = 1;
+    assert_eq!(
+        burst
+            .acquire(now + ttl - Duration::from_nanos(1), &v, &r, 1)
+            .err(),
+        Some(Outcome::RtStale)
+    );
+    // Looking up the oldest record cannot promote it past the next expiry.
+    drop(burst.acquire(now + ttl, &v, &r, 1).unwrap());
+    r.request_id = 2;
+    assert_eq!(
+        burst.acquire(now + ttl, &v, &r, 1).err(),
+        Some(Outcome::RtStale)
+    );
+    drop(
+        burst
+            .acquire(now + ttl + Duration::from_millis(1), &v, &r, 1)
+            .unwrap(),
+    );
+
+    const LIMIT: usize = 4;
+    r.request_id = 1;
+    let mut a = Attempts::new(epoch, 1, LIMIT, ttl).unwrap();
     let owner = a.acquire(now, &v, &r, 1).unwrap();
     v.target = "/cache/b";
     r.path = v.target.into();
@@ -1460,7 +1490,7 @@ fn read_through_admission_reclaims_slots_and_keeps_bounded_replay() {
         assert_eq!(a.acquire(now, &v, &r, 1).err(), Some(Outcome::RtBusy));
     }
     drop(owner);
-    for id in 2..TRIAL_LIMIT as u64 {
+    for id in 2..LIMIT as u64 {
         r.request_id = id;
         drop(a.acquire(now, &v, &r, 1).unwrap());
     }
@@ -1484,6 +1514,31 @@ fn read_through_admission_reclaims_slots_and_keeps_bounded_replay() {
         a.acquire(now + ttl, &v, &r, 1).err(),
         Some(Outcome::RtStale)
     );
+}
+
+#[test]
+fn read_through_replay_budget_does_not_expand_the_stage_limit() {
+    let (fs, m) = setup();
+    let a = claim(&fs, &m, 1);
+    {
+        let mut d = fs.fs_dir.write();
+        let writers = &mut d.trial().unwrap().writers;
+        for inode in 1..=1_024 {
+            writers.insert(
+                -inode,
+                StageWriter {
+                    attempt: inode.to_string(),
+                    worker: a.worker,
+                    session: a.session.clone(),
+                    lease: Weak::new(),
+                },
+            );
+        }
+    }
+    assert!(fs.begin_stage(&a).is_err());
+    assert_eq!(fs.fill_phase(&a).unwrap(), Phase::Claimed);
+    fs.fs_dir.write().trial().unwrap().writers.remove(&-1);
+    fs.begin_stage(&a).unwrap();
 }
 
 #[test]

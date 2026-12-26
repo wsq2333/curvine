@@ -34,7 +34,10 @@ enum TrialState {
     Reconciling,
 }
 
-const TRIAL_LIMIT: usize = 1024;
+const STAGE_WRITER_LIMIT: usize = 1_024;
+// A 30 s trial can admit 30k distinct requests without retaining their paths.
+#[cfg(test)]
+const REPLAY_LIMIT: usize = 32_768;
 
 struct StageWriter {
     attempt: String,
@@ -159,7 +162,7 @@ impl MasterFilesystem {
             return err_box!("invalid or duplicate trial mount");
         }
         Self::check_fill_mount(&d, &mount)?;
-        let attempts = Attempts::new(epoch, generation, TRIAL_LIMIT, ttl).ok_or_else(stale)?;
+        let attempts = Attempts::new(epoch, generation, REPLAY_LIMIT, ttl).ok_or_else(stale)?;
         let staging = format!("{root}/{STAGING}");
         if self.mount_table.path_is_under_bind_view(root)
             || self.mount_table.bind_view_source_ancestor(root)?.is_some()
@@ -389,7 +392,7 @@ impl MasterFilesystem {
         }
         let t = d.trial()?;
         let root = t.staging.clone();
-        if t.writers.len() >= TRIAL_LIMIT {
+        if t.writers.len() >= STAGE_WRITER_LIMIT {
             return Err(stale());
         }
         let expected = t.root_id;

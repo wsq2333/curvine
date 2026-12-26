@@ -15,8 +15,8 @@
 //! Single-writer PoC. All mutations are serialized by the namespace write guard.
 use super::{authority::ReadView, Grants, Outcome, Request, Utils};
 use curvine_config::read_through::ReadObject;
+use lru::LruCache;
 use std::{
-    collections::{HashSet, VecDeque},
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -83,8 +83,7 @@ pub struct Attempts {
     book: Grants,
     owner: Option<Owner>,
     replay_limit: usize,
-    replay: HashSet<(String, u64)>,
-    deadlines: VecDeque<(Instant, (String, u64))>,
+    replay: LruCache<(String, u64), Instant>,
 }
 
 impl Attempts {
@@ -94,8 +93,9 @@ impl Attempts {
             generation,
             book: Grants::new(1, ttl)?,
             replay_limit: std::num::NonZeroUsize::new(capacity)?.get(),
-            replay: HashSet::new(),
-            deadlines: VecDeque::new(),
+            // Grow on demand. issue() reserves space before admitting the
+            // sole active grant, so no live key is automatically evicted.
+            replay: LruCache::unbounded(),
             owner: None,
         })
     }
@@ -109,10 +109,7 @@ impl Attempts {
             owner.phase = Phase::Aborted;
         }
         // Keep replay records until their original expiry.
-        for e in self.book.entries.values_mut() {
-            e.finished = true;
-        }
-        self.book.paths.clear();
+        self.book.finish_trial();
     }
 
     fn validate(&self, v: &ReadView<'_>) -> Result<(), Outcome> {
@@ -131,29 +128,21 @@ impl Attempts {
     // Only the trial uses this single-slot book. Preserve replay protection
     // without pinning a finished grant, the object path or a worker session.
     fn reap(&mut self, now: Instant) {
+        // A fixed TTL and one active writer keep deadlines in insertion
+        // order. contains() is deliberately non-promoting on replay.
         while self
-            .deadlines
-            .front()
-            .is_some_and(|(until, _)| *until <= now)
+            .replay
+            .peek_lru()
+            .is_some_and(|(_, until)| *until <= now)
         {
-            if let Some((_, key)) = self.deadlines.pop_front() {
-                self.replay.remove(&key);
-            }
+            self.replay.pop_lru();
         }
         if let Some(o) = self.owner.take() {
             self.book.finish(&o.ticket);
         }
-        self.book.expire(now);
-        if let Some((until, ticket)) = self.book.expiry.front() {
-            if let Some(e) = self.book.entries.get(ticket).filter(|e| e.finished) {
-                let key = (e.principal.clone(), e.request.request_id);
-                self.replay.insert(key.clone());
-                self.deadlines.push_back((*until, key));
-                self.book.entries.clear();
-                self.book.requests.clear();
-                self.book.paths.clear();
-                self.book.expiry.clear();
-            }
+        if let Some((key, until)) = self.book.take_finished_trial(now) {
+            debug_assert!(self.replay.len() < self.replay_limit);
+            self.replay.put(key, until);
         }
     }
 

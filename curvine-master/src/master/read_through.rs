@@ -78,6 +78,32 @@ impl Grants {
         }
     }
 
+    #[cfg(feature = "read-through-poc")]
+    fn finish_trial(&mut self) {
+        debug_assert_eq!(self.capacity, 1);
+        if let Some((_, ticket)) = self.expiry.front().cloned() {
+            self.finish(&ticket);
+        }
+    }
+
+    // Only the isolated single-writer trial compresses retired grants.
+    // Multi-ticket callers retain the original entries through expiry.
+    #[cfg(feature = "read-through-poc")]
+    fn take_finished_trial(&mut self, now: Instant) -> Option<((String, u64), Instant)> {
+        debug_assert_eq!(self.capacity, 1);
+        self.expire(now);
+        let (_, ticket) = self.expiry.front()?;
+        if !self.entries.get(ticket)?.finished {
+            return None;
+        }
+        let (until, ticket) = self.expiry.pop_front()?;
+        let entry = self.entries.remove(&ticket)?;
+        let key = (entry.principal, entry.request.request_id);
+        self.requests.remove(&key);
+        // finish() already released the path, which may have a successor.
+        Some((key, until))
+    }
+
     pub fn issue(
         &mut self,
         now: Instant,
