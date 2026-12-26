@@ -30,6 +30,38 @@ pub enum ReadFailure {
     Busy,
     Denied,
     Invalid,
+    Hit,
+    Stale,
+    SourceChanged,
+    SourceError,
+}
+
+fn refusal(outcome: Option<Outcome>) -> ReadFailure {
+    match outcome {
+        Some(Outcome::RtBusy) => ReadFailure::Busy,
+        Some(Outcome::RtBypass) => ReadFailure::Unavailable,
+        Some(Outcome::RtDenied) => ReadFailure::Denied,
+        Some(Outcome::RtHit) => ReadFailure::Hit,
+        Some(Outcome::RtStale) => ReadFailure::Stale,
+        Some(Outcome::RtSourceChanged) => ReadFailure::SourceChanged,
+        Some(Outcome::RtSourceError) => ReadFailure::SourceError,
+        _ => ReadFailure::Invalid,
+    }
+}
+
+fn transport(error: curvine_io::IOError) -> ReadFailure {
+    use std::io::ErrorKind::*;
+    match error.kind() {
+        TimedOut | BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected
+        | UnexpectedEof => ReadFailure::Unavailable,
+        _ => ReadFailure::Invalid,
+    }
+}
+
+// All decoded messages carry a receipt timestamp, even an invalid frame
+// with both statuses unset. Only the local EOF sentinel has none.
+fn disconnected(msg: &Message) -> bool {
+    msg.is_empty() && msg.time.is_none()
 }
 
 /// A checked Leader reply and the original object are moved together. The
@@ -183,7 +215,7 @@ impl ReadChannel {
     }
 
     async fn exchange(&mut self, size: u32) -> Result<DataSlice, ReadFailure> {
-        let mut frame = self.frame.take().ok_or(ReadFailure::Unavailable)?;
+        let mut frame = self.frame.take().ok_or(ReadFailure::Invalid)?;
         let status = if size == 0 {
             RequestStatus::Complete
         } else if self.seq == 0 {
@@ -212,7 +244,7 @@ impl ReadChannel {
         })
         .await
         .map_err(|_| ReadFailure::Unavailable)?
-        .map_err(|_| ReadFailure::Unavailable)?;
+        .map_err(transport)?;
         let eof = size == 0 || self.offset + size as i64 == self.object.length();
         let data = check(
             response,
@@ -244,7 +276,7 @@ fn check(
     version: &str,
 ) -> Result<DataSlice, ReadFailure> {
     // RpcFrame signals an orderly peer shutdown with Message::empty().
-    if msg.is_empty() {
+    if disconnected(&msg) {
         return Err(ReadFailure::Unavailable);
     }
     if msg.code() != i8::from(RpcCode::ReadThrough)
@@ -259,11 +291,12 @@ fn check(
     let h = msg
         .parse_header::<Reply>()
         .map_err(|_| ReadFailure::Invalid)?;
-    match Outcome::from_i32(h.outcome) {
-        Some(Outcome::RtAccepted) => (),
-        Some(Outcome::RtBusy) => return Err(ReadFailure::Busy),
-        Some(Outcome::RtBypass) => return Err(ReadFailure::Unavailable),
-        _ => return Err(ReadFailure::Denied),
+    let outcome = Outcome::from_i32(h.outcome);
+    if outcome != Some(Outcome::RtAccepted) {
+        if h.offset != offset || h.eof || h.version.is_some() || msg.data_len() != 0 {
+            return Err(ReadFailure::Invalid);
+        }
+        return Err(refusal(outcome));
     }
     if h.offset != offset
         || h.eof != eof
@@ -299,7 +332,13 @@ fn read_through_rejects_mismatched_replies() {
     assert!(run("v1", 0, Outcome::RtAccepted as i32).is_ok());
     assert!(run("v2", 0, Outcome::RtAccepted as i32).is_err());
     assert!(run("v1", 3, Outcome::RtAccepted as i32).is_err());
-    assert!(matches!(run("v1", 0, 999), Err(ReadFailure::Denied)));
+    for code in [999, Outcome::RtBusy as i32, Outcome::RtBypass as i32] {
+        assert!(matches!(run("v1", 0, code), Err(ReadFailure::Invalid)));
+    }
+    let mut malformed = Message::empty();
+    malformed.set_time();
+    assert!(!disconnected(&malformed));
+    assert!(disconnected(&Message::empty()));
 }
 
 /// Send one request on an exclusive, authenticated Leader connection. The
@@ -326,15 +365,9 @@ pub async fn acquire(
         .build();
     let id = msg.req_id();
     let seq = msg.seq_id();
-    frame
-        .send(msg)
-        .await
-        .map_err(|_| ReadFailure::Unavailable)?;
-    let response = frame
-        .receive()
-        .await
-        .map_err(|_| ReadFailure::Unavailable)?;
-    if response.is_empty() {
+    frame.send(msg).await.map_err(transport)?;
+    let response = frame.receive().await.map_err(transport)?;
+    if disconnected(&response) {
         return Err(ReadFailure::Unavailable);
     }
     if response.code() != i8::from(RpcCode::AcquireReadThrough)
@@ -365,11 +398,7 @@ fn check_grant(
         {
             Ok(g)
         }
-        (Some(Outcome::RtBusy), None) => Err(ReadFailure::Busy),
-        (Some(Outcome::RtBypass | Outcome::RtHit | Outcome::RtStale), None) => {
-            Err(ReadFailure::Unavailable)
-        }
-        (Some(Outcome::RtDenied), None) => Err(ReadFailure::Denied),
+        (outcome, None) => Err(refusal(outcome)),
         _ => Err(ReadFailure::Invalid),
     }
 }
@@ -391,6 +420,15 @@ fn read_through_validates_grant_term_and_outcome() {
     assert_eq!(check_grant(reply.clone(), 1), Err(ReadFailure::Invalid));
     reply.grant = None;
     assert_eq!(check_grant(reply.clone(), 1), Err(ReadFailure::Busy));
+    for (code, reason) in [
+        (Outcome::RtHit, ReadFailure::Hit),
+        (Outcome::RtStale, ReadFailure::Stale),
+        (Outcome::RtBypass, ReadFailure::Unavailable),
+        (Outcome::RtAccepted, ReadFailure::Invalid),
+    ] {
+        reply.outcome = code as i32;
+        assert_eq!(check_grant(reply.clone(), 1), Err(reason));
+    }
     reply.outcome = 999;
     assert_eq!(check_grant(reply, 1), Err(ReadFailure::Invalid));
 }

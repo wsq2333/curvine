@@ -40,6 +40,10 @@ use tokio::{
 
 async fn pair() -> (RpcFrame, RpcFrame) {
     let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    pair_on(&l).await
+}
+
+async fn pair_on(l: &TcpListener) -> (RpcFrame, RpcFrame) {
     let (c, s) = tokio::join!(TcpStream::connect(l.local_addr().unwrap()), l.accept());
     let frame = |stream: TcpStream| {
         stream.set_nodelay(true).unwrap();
@@ -115,6 +119,9 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
     let fs = UfsFileSystem::new(&path, Default::default(), None).unwrap();
     let worker = Arc::new(ReadBudget::new(1, 4).unwrap());
     for case in [
+        "hit",
+        "stale",
+        "bypass",
         "disconnect",
         "seek",
         "deny",
@@ -162,8 +169,12 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
                 Duration::from_secs(2),
                 |_| async move {
                     assert_ne!(case, "full", "must reject before touching UFS");
-                    if case == "deny" {
-                        return Err(Outcome::RtDenied);
+                    match case {
+                        "deny" => return Err(Outcome::RtDenied),
+                        "hit" => return Err(Outcome::RtHit),
+                        "stale" => return Err(Outcome::RtStale),
+                        "bypass" => return Err(Outcome::RtBypass),
+                        _ => (),
                     }
                     if case == "cancel" {
                         std::future::pending::<()>().await;
@@ -200,7 +211,17 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
         .unwrap();
         let mut r = ReadThroughReader::new(direct, p, async move { Ok(ch) });
         match case {
-            "deny" | "bad-version" | "short" => assert!(r.fuse_read(0, 4).await.is_err()),
+            "hit" | "stale" | "deny" | "bad-version" | "short" => {
+                assert!(r.fuse_read(0, 4).await.is_err());
+                let expected = match case {
+                    "hit" => ReadFailure::Hit,
+                    "stale" => ReadFailure::Stale,
+                    _ => ReadFailure::Denied,
+                };
+                assert_eq!(r.failure(), Some(expected));
+                assert!(r.fuse_read(4, 4).await.is_err());
+                assert_eq!(r.proxy_bytes(), 0);
+            }
             "cancel" => {
                 let result =
                     tokio::time::timeout(Duration::from_millis(30), r.fuse_read(0, 4)).await;
@@ -240,7 +261,7 @@ async fn read_through_faults_preserve_exact_bytes_and_return_permits() {
                 assert_eq!(
                     r.proxy_bytes(),
                     match case {
-                        "stall" | "full" => 0,
+                        "stall" | "full" | "bypass" => 0,
                         "disconnect" => 4,
                         _ => 12,
                     }

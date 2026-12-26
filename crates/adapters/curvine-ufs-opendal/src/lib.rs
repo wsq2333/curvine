@@ -218,6 +218,29 @@ fn opendal_error(operation: impl AsRef<str>, path: impl AsRef<str>, e: opendal::
     storage_error(operation, path, e, not_found)
 }
 
+// Preserve only typed failure information for the pinned proxy. Ordinary
+// UFS opens and reads retain their existing error conversion.
+fn read_error(pin: bool, operation: &str, path: &str, error: opendal::Error) -> FsError {
+    if pin {
+        return pinned_error(path, error.into());
+    }
+    opendal_error(operation, path, error)
+}
+
+fn pinned_error(path: &str, error: std::io::Error) -> FsError {
+    let kind = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<opendal::Error>())
+        .map(opendal::Error::kind);
+    match kind {
+        Some(ErrorKind::ConditionNotMatch | ErrorKind::NotFound) => FsError::file_expired(path),
+        Some(ErrorKind::PermissionDenied) => {
+            FsError::io(std::io::ErrorKind::PermissionDenied.into())
+        }
+        _ => FsError::io(error),
+    }
+}
+
 fn opendal_io_error(
     operation: impl AsRef<str>,
     path: impl AsRef<str>,
@@ -451,7 +474,7 @@ impl OpendalFileSystem {
                 self.operator
                     .stat(&object_path)
                     .await
-                    .map_err(|e| opendal_error("Failed to stat file", &object_path, e))
+                    .map_err(|e| read_error(pin, "Failed to stat file", &object_path, e))
             })
             .await?;
         let status = Self::read_status(path, &metadata);
@@ -515,7 +538,14 @@ impl OpendalReader {
             }
             let data = request
                 .await
-                .map_err(|e| opendal_error("Failed to read random range", &self.object_path, e))?
+                .map_err(|e| {
+                    read_error(
+                        self.pinned_etag.is_some(),
+                        "Failed to read random range",
+                        &self.object_path,
+                        e,
+                    )
+                })?
                 .to_bytes();
             let expected = (end - start) as usize;
             if data.len() != expected {
@@ -541,15 +571,27 @@ impl OpendalReader {
             if let Some(tag) = self.pinned_etag() {
                 request = request.if_match(tag);
             }
-            let reader = request
-                .await
-                .map_err(|e| opendal_error("Failed to create reader", &self.object_path, e))?;
+            let reader = request.await.map_err(|e| {
+                read_error(
+                    self.pinned_etag.is_some(),
+                    "Failed to create reader",
+                    &self.object_path,
+                    e,
+                )
+            })?;
 
             self.byte_stream = Some(
                 reader
                     .into_bytes_stream(self.pos as u64..self.length as u64)
                     .await
-                    .map_err(|e| opendal_error("Failed to create stream", &self.object_path, e))?,
+                    .map_err(|e| {
+                        read_error(
+                            self.pinned_etag.is_some(),
+                            "Failed to create stream",
+                            &self.object_path,
+                            e,
+                        )
+                    })?,
             );
         }
 
@@ -561,6 +603,9 @@ impl OpendalReader {
             Some(Ok(chunk)) => Ok(DataSlice::Bytes(chunk)),
             Some(Err(e)) => {
                 self.byte_stream = None;
+                if self.pinned_etag.is_some() {
+                    return Err(pinned_error(&self.object_path, e));
+                }
                 Err(opendal_io_error(
                     "Failed to read chunk",
                     &self.object_path,

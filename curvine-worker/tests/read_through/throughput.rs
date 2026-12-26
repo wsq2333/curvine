@@ -86,6 +86,17 @@ async fn source(
             counts.get.fetch_add(1, Relaxed);
             if h.get("if-match").is_some_and(|v| v == TAG) {
                 counts.conditioned.fetch_add(1, Relaxed);
+                match idx {
+                    9998 => return response.status(403).body(Body::empty()).unwrap(),
+                    9997 => {
+                        return response
+                            .status(200)
+                            .header("content-length", 0)
+                            .body(Body::empty())
+                            .unwrap()
+                    }
+                    _ => (),
+                }
                 if idx == 9999 || current != TAG {
                     return response.status(412).body(Body::empty()).unwrap();
                 }
@@ -125,11 +136,20 @@ async fn source(
 }
 
 async fn pinned(fs: &UfsFileSystem, path: &Path) -> curvine_unified_fs::UfsReader {
+    try_pinned(fs, path).await.unwrap()
+}
+
+async fn try_pinned(
+    fs: &UfsFileSystem,
+    path: &Path,
+) -> Result<curvine_unified_fs::UfsReader, Outcome> {
     let UfsFileSystem::Opendal(fs) = fs else {
-        panic!("expected OpenDAL")
+        return Err(Outcome::RtDenied);
     };
-    let reader = fs.open_read_through(path).await.unwrap();
-    curvine_unified_fs::UfsReader::Opendal(reader)
+    fs.open_read_through(path)
+        .await
+        .map(curvine_unified_fs::UfsReader::Opendal)
+        .map_err(curvine_worker::read_through::stream::source_failure)
 }
 
 #[tokio::test]
@@ -222,47 +242,189 @@ async fn read_through_checks_the_opened_object_on_both_sides() {
 }
 
 #[tokio::test]
-async fn read_through_disconnect_cannot_splice_another_version() {
+async fn read_through_disconnect_resumes_only_the_same_version() {
+    for replaced in [false, true] {
+        let counts = Arc::new(Counts::default());
+        let mut data = vec![7; N + 251];
+        data[1..13].copy_from_slice(b"abcdefghijkl");
+        let (url, http) = source(0, counts.clone(), Bytes::from(data)).await;
+        let fs = ufs(&url);
+        let p = plan(policy(ROOT), "/cache/1", N as i64, TAG);
+        let path = Path::new(p.object.source()).unwrap();
+        let direct = pinned(&fs, &path).await;
+        let (c, mut s) = worker_pair().await;
+        let task = tokio::spawn(async move {
+            let req = s.receive().await.unwrap();
+            let frame = curvine_proto::ReadThroughFrame {
+                outcome: Outcome::RtAccepted as i32,
+                offset: 0,
+                eof: false,
+                version: Some(TAG.into()),
+            };
+            s.send(
+                MessageBuilder::success_with_header(&req, frame)
+                    .data(curvine_io::DataSlice::Bytes(Bytes::from_static(b"abcd")))
+                    .build(),
+            )
+            .await
+            .unwrap();
+        });
+        let ch = ReadChannel::new(
+            c,
+            fixture_grant(p.object.clone()),
+            4,
+            TIMEOUT,
+            Instant::now() + TIMEOUT,
+        )
+        .unwrap();
+        let mut reader = ReadThroughReader::new(direct, p, async move { Ok(ch) });
+        assert_eq!(reader.fuse_read(0, 4).await.unwrap()[0].as_slice(), b"abcd");
+        task.await.unwrap();
+        counts.replaced.store(replaced, Relaxed);
+        if replaced {
+            assert!(reader.fuse_read(4, 4).await.is_err());
+            assert_eq!(reader.failure(), Some(ReadFailure::SourceChanged));
+            assert!(reader.fuse_read(0, 4).await.is_err());
+        } else {
+            let resumed = reader.fuse_read(4, 8).await.unwrap();
+            assert_eq!(
+                resumed
+                    .iter()
+                    .flat_map(|v| v.as_slice())
+                    .copied()
+                    .collect::<Vec<_>>(),
+                b"efghijkl"
+            );
+            assert_eq!(reader.failure(), None);
+        }
+        assert_eq!(reader.proxy_bytes(), 4);
+        assert_eq!(counts.get.load(Relaxed), 1);
+        assert_eq!(counts.conditioned.load(Relaxed), 1);
+        http.abort();
+    }
+}
+
+#[tokio::test]
+async fn read_through_bad_reply_and_reconnect_do_not_bypass() {
     let counts = Arc::new(Counts::default());
     let (url, http) = source(0, counts.clone(), Bytes::from(vec![7; N + 251])).await;
     let fs = ufs(&url);
-    let p = plan(policy(ROOT), "/cache/1", N as i64, TAG);
-    let path = Path::new(p.object.source()).unwrap();
-    let direct = pinned(&fs, &path).await;
-    let (c, mut s) = worker_pair().await;
-    let task = tokio::spawn(async move {
-        let req = s.receive().await.unwrap();
-        let frame = curvine_proto::ReadThroughFrame {
-            outcome: Outcome::RtAccepted as i32,
-            offset: 0,
-            eof: false,
-            version: Some(TAG.into()),
-        };
-        s.send(
-            MessageBuilder::success_with_header(&req, frame)
-                .data(curvine_io::DataSlice::Bytes(Bytes::from_static(b"abcd")))
-                .build(),
-        )
-        .await
-        .unwrap();
-    });
-    let ch = ReadChannel::new(
-        c,
-        fixture_grant(p.object.clone()),
-        4,
-        TIMEOUT,
-        Instant::now() + TIMEOUT,
-    )
-    .unwrap();
-    let mut reader = ReadThroughReader::new(direct, p, async move { Ok(ch) });
-    assert_eq!(reader.fuse_read(0, 4).await.unwrap()[0].as_slice(), b"abcd");
-    task.await.unwrap();
-    counts.replaced.store(true, Relaxed);
-    assert!(reader.fuse_read(4, 4).await.is_err());
-    assert_eq!(reader.proxy_bytes(), 4);
-    assert_eq!(counts.get.load(Relaxed), 1);
-    assert_eq!(counts.conditioned.load(Relaxed), 1);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    for session in ["local", "restarted"] {
+        let p = plan(policy(ROOT), "/cache/1", N as i64, TAG);
+        let direct = pinned(&fs, &Path::new(p.object.source()).unwrap()).await;
+        let (frame, mut peer) = pair_on(&listener).await;
+        let conn = WorkerConnection::fixture(frame, &peer, 1, session, 1);
+        let grant = fixture_grant(p.object.clone());
+        let server = tokio::spawn(async move {
+            if session == "restarted" {
+                let mut byte = [0];
+                assert_eq!(peer.io_mut().peek(&mut byte).await.unwrap(), 0);
+                return;
+            }
+            let msg = peer.receive().await.unwrap();
+            let malformed = curvine_proto::ReadThroughFrame {
+                outcome: Outcome::RtBypass as i32,
+                offset: 4, // No bytes were delivered.
+                version: None,
+                eof: false,
+            };
+            peer.send(MessageBuilder::success_with_header(&msg, malformed).build())
+                .await
+                .unwrap();
+        });
+        let mut r = ReadThroughReader::new(direct, p, async move {
+            ReadChannel::new(conn, grant, 4, TIMEOUT, Instant::now() + TIMEOUT)
+        });
+        assert!(r.fuse_read(0, 4).await.is_err());
+        assert_eq!(
+            r.failure(),
+            Some(if session == "local" {
+                ReadFailure::Invalid
+            } else {
+                ReadFailure::Denied
+            })
+        );
+        assert!(r.fuse_read(4, 4).await.is_err());
+        assert_eq!(counts.get.load(Relaxed), 0);
+        tokio::time::timeout(TIMEOUT, server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
     http.abort();
+}
+
+#[tokio::test]
+async fn read_through_source_errors_are_terminal_over_rpc() {
+    for (idx, reason) in [
+        (9998, ReadFailure::Denied),
+        (9999, ReadFailure::SourceChanged),
+        (9997, ReadFailure::SourceError),
+    ] {
+        let counts = Arc::new(Counts::default());
+        let (url, http) = source(0, counts.clone(), Bytes::from(vec![7; N + 251])).await;
+        let fs = ufs(&url);
+        let target = format!("/cache/{idx}");
+        let mount = policy(ROOT);
+        let p = plan(mount.clone(), &target, N as i64, TAG);
+        let path = Path::new(p.object.source()).unwrap();
+        let direct = pinned(&fs, &path).await;
+        let worker = Arc::new(ReadBudget::new(1, 4).unwrap());
+        let budget = EndpointBudget::new(worker.clone(), 1, 4).unwrap();
+        let (c, mut s) = worker_pair().await;
+        let (m, mut master) = pair().await;
+        let req = request(&mount, &target, 1);
+        let server = tokio::spawn(async move {
+            // Completed tickets remain in the replay table until expiry.
+            // Reserve a second entry to test release of the *same path*.
+            let book = Arc::new(Mutex::new(Grants::new(2, TIMEOUT).unwrap()));
+            let auth = view(&mount, &target);
+            let msg = master.receive().await.unwrap();
+            let rpc_req = msg.parse_header::<Request>().unwrap();
+            let reply = auth.acquire(&mut book.lock().unwrap(), Clock::now(), &rpc_req);
+            master
+                .send(MessageBuilder::success_with_header(&msg, reply).build())
+                .await
+                .unwrap();
+            serve_one(&mut s, &budget, TIMEOUT, TIMEOUT, |ticket| async {
+                let obj = auth.claim(&mut book.lock().unwrap(), Clock::now(), &ticket)?;
+                let lease = Release(book.clone(), ticket);
+                let upstream = try_pinned(&fs, &Path::new(obj.source()).unwrap()).await?;
+                Authorized::bind(&mount, 1, obj, upstream, lease)
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                auth.acquire(&mut book.lock().unwrap(), Clock::now(), &rpc_req)
+                    .outcome,
+                Outcome::RtStale as i32
+            );
+            assert!(auth
+                .acquire(
+                    &mut book.lock().unwrap(),
+                    Clock::now(),
+                    &request(&mount, &target, 2)
+                )
+                .grant
+                .is_some());
+        });
+        let object = p.object.clone();
+        let mut r = ReadThroughReader::new(direct, p, async move {
+            let grant = request_grant(&mut Some(m), req, object).await?;
+            ReadChannel::new(c, grant, 4, TIMEOUT, Instant::now() + TIMEOUT)
+        });
+        assert!(r.fuse_read(0, 4).await.is_err());
+        assert_eq!(r.failure(), Some(reason), "case {idx}");
+        assert!(r.fuse_read(8, 4).await.is_err());
+        server.await.unwrap();
+        assert_eq!(r.proxy_bytes(), 0);
+        assert_eq!(counts.get.load(Relaxed), 1);
+        assert_eq!(counts.conditioned.load(Relaxed), 1);
+        assert_eq!(worker.load().sessions, 0);
+        assert_eq!(worker.load().bytes, 0);
+        http.abort();
+    }
 }
 
 fn ufs(url: &str) -> UfsFileSystem {
@@ -346,7 +508,7 @@ impl Bench {
                         auth.claim(&mut self.book.lock().unwrap(), Clock::now(), &ticket)?;
                     let lease = Release(self.book.clone(), ticket);
                     let path = Path::new(object.source()).unwrap();
-                    let reader = pinned(&self.worker, &path).await;
+                    let reader = try_pinned(&self.worker, &path).await?;
                     Authorized::bind(&self.mount, 1, object, reader, lease)
                 },
             )

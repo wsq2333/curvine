@@ -294,4 +294,7 @@ enum ReadThroughOutcome {
     RT_STALE = 3;
     RT_ACCEPTED = 4;
     RT_HIT = 5;
+    RT_SOURCE_CHANGED = 6;
+    RT_SOURCE_ERROR = 7;
+    RT_INVALID = 8;
 }

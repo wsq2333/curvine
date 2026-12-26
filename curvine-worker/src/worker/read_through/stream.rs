@@ -95,6 +95,32 @@ fn reply(
     .build()
 }
 
+/// Classify before conversion to the wire format. Unknown source failures
+/// are terminal, including a premature EOF when assembling a full frame.
+pub fn source_failure(err: FsError) -> Outcome {
+    match err {
+        FsError::Expired(_) | FsError::FileNotFound(_) => Outcome::RtSourceChanged,
+        FsError::IO(e) if e.source.kind() == std::io::ErrorKind::PermissionDenied => {
+            Outcome::RtDenied
+        }
+        FsError::Timeout(_) => Outcome::RtBypass,
+        _ => Outcome::RtSourceError,
+    }
+}
+
+// Use only between frames. Never retry a partial send.
+async fn reject(
+    io: &mut RpcFrame,
+    req: &Message,
+    offset: i64,
+    reason: Outcome,
+    deadline: Instant,
+) -> FsResult<()> {
+    let frame = reply(req, reason, offset, None, false, DataSlice::Empty);
+    timeout_at(deadline, io.send(frame)).await??;
+    Ok(())
+}
+
 async fn read_frame<R: Reader>(reader: &mut R, size: usize) -> FsResult<DataSlice> {
     let first = reader.async_read(Some(size)).await?;
     if first.len() == size {
@@ -126,59 +152,45 @@ pub async fn serve_one<R: Reader, G, F: Future<Output = Result<Authorized<R, G>,
     claim: impl FnOnce(String) -> F,
 ) -> FsResult<()> {
     let mut req = timeout(idle, io.receive()).await??;
-    let mut cmd = parse(&req, 0, 0)?;
+    let deadline = Instant::now() + lifetime;
+    let limit = || deadline.min(Instant::now() + idle);
+    let Ok(mut cmd) = parse(&req, 0, 0) else {
+        return reject(io, &req, 0, Outcome::RtInvalid, limit()).await;
+    };
     if req.request_status() != RequestStatus::Open
         || !(1..=READ_THROUGH_MAX_FRAME).contains(&cmd.size)
     {
-        return Err(invalid());
+        return reject(io, &req, 0, Outcome::RtInvalid, limit()).await;
     }
-    let ticket = cmd
-        .ticket
-        .take()
-        .filter(|v| !v.is_empty())
-        .ok_or_else(invalid)?;
-    let deadline = Instant::now() + lifetime;
+    let Some(ticket) = cmd.ticket.take().filter(|v| !v.is_empty()) else {
+        return reject(io, &req, 0, Outcome::RtInvalid, limit()).await;
+    };
     let id = req.req_id();
     let cap = cmd.size;
     let Some(_permits) = budget.try_enter(cap) else {
-        timeout(
-            idle,
-            io.send(reply(
-                &req,
-                Outcome::RtBusy,
-                0,
-                None,
-                false,
-                DataSlice::Empty,
-            )),
-        )
-        .await??;
-        return Ok(());
+        return reject(io, &req, 0, Outcome::RtBusy, limit()).await;
     };
-    let mut obj = match timeout_at(deadline.min(Instant::now() + idle), claim(ticket)).await? {
+    let mut obj = match timeout_at(limit(), claim(ticket)).await? {
         Ok(v) => v,
-        other => {
-            let reason = match other {
-                Err(Outcome::RtBusy) => Outcome::RtBusy,
-                Err(Outcome::RtBypass) => Outcome::RtBypass,
-                _ => Outcome::RtDenied,
+        Err(reason) => {
+            let reason = if reason == Outcome::RtAccepted {
+                Outcome::RtInvalid
+            } else {
+                reason
             };
-            timeout(
-                idle,
-                io.send(reply(&req, reason, 0, None, false, DataSlice::Empty)),
-            )
-            .await??;
-            return Ok(());
+            return reject(io, &req, 0, reason, limit()).await;
         }
     };
     let mut pos = 0;
     let mut seq = 0i32;
     loop {
         if req.req_id() != id || cmd.size > cap {
-            return Err(invalid());
+            return reject(io, &req, pos, Outcome::RtInvalid, limit()).await;
         }
         if req.request_status() == RequestStatus::Complete && seq > 0 && cmd.size == 0 {
-            timeout_at(deadline, obj.reader.complete()).await??;
+            if let Err(e) = timeout_at(limit(), obj.reader.complete()).await? {
+                return reject(io, &req, pos, source_failure(e), limit()).await;
+            }
             timeout_at(
                 deadline,
                 io.send(reply(
@@ -196,17 +208,19 @@ pub async fn serve_one<R: Reader, G, F: Future<Output = Result<Authorized<R, G>,
         if (seq > 0 && req.request_status() != RequestStatus::Running)
             || !cmd.valid_range(obj.object.length())
         {
-            return Err(invalid());
+            return reject(io, &req, pos, Outcome::RtInvalid, limit()).await;
         }
-        let data = timeout_at(
-            deadline.min(Instant::now() + idle),
-            read_frame(&mut obj.reader, cmd.size as usize),
-        )
-        .await??;
+        let data = match timeout_at(limit(), read_frame(&mut obj.reader, cmd.size as usize)).await?
+        {
+            Ok(data) => data,
+            Err(e) => return reject(io, &req, pos, source_failure(e), limit()).await,
+        };
         let next = pos + cmd.size as i64;
         let eof = next == obj.object.length();
         if eof {
-            timeout_at(deadline, obj.reader.complete()).await??;
+            if let Err(e) = timeout_at(limit(), obj.reader.complete()).await? {
+                return reject(io, &req, pos, source_failure(e), limit()).await;
+            }
         }
         let frame = reply(
             &req,
@@ -216,16 +230,19 @@ pub async fn serve_one<R: Reader, G, F: Future<Output = Result<Authorized<R, G>,
             eof,
             data,
         );
-        timeout_at(deadline.min(Instant::now() + idle), io.send(frame)).await??;
+        timeout_at(limit(), io.send(frame)).await??;
         if eof {
             return Ok(());
         }
         pos = next;
         seq = seq.checked_add(1).ok_or_else(invalid)?;
-        req = timeout_at(deadline.min(Instant::now() + idle), io.receive()).await??;
-        cmd = parse(&req, seq, pos)?;
+        req = timeout_at(limit(), io.receive()).await??;
+        let Ok(next_command) = parse(&req, seq, pos) else {
+            return reject(io, &req, pos, Outcome::RtInvalid, limit()).await;
+        };
+        cmd = next_command;
         if cmd.ticket.is_some() {
-            return Err(invalid());
+            return reject(io, &req, pos, Outcome::RtInvalid, limit()).await;
         }
     }
 }

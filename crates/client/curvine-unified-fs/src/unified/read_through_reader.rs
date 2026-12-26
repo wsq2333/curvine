@@ -61,7 +61,7 @@ pub struct ReadThroughReader<F> {
     channel: Option<ReadChannel>,
     pos: i64,
     chunk: DataSlice,
-    failed: bool,
+    failure: Option<ReadFailure>,
     direct_only: bool,
     served: i64,
 }
@@ -78,10 +78,15 @@ impl<F> ReadThroughReader<F> {
             channel: None,
             pos: 0,
             chunk: DataSlice::Empty,
-            failed,
+            failure: failed.then_some(ReadFailure::Invalid),
             direct_only: false,
             served: 0,
         }
+    }
+
+    /// Hit requests a cache lookup. Stale requires a new plan. Neither is a bypass.
+    pub fn failure(&self) -> Option<ReadFailure> {
+        self.failure
     }
 
     pub fn proxy_bytes(&self) -> i64 {
@@ -106,11 +111,11 @@ impl<F> ReadThroughReader<F> {
             }
         }
         self.bypass();
-        if matches!(reason, ReadFailure::Denied | ReadFailure::Invalid) {
-            self.failed = true;
-            return Err(FsError::common(
-                "untrusted or inconsistent read-through response",
-            ));
+        if !matches!(reason, ReadFailure::Busy | ReadFailure::Unavailable) {
+            self.failure = Some(reason);
+            return Err(FsError::common(format!(
+                "read-through terminated ({reason:?})"
+            )));
         }
         Ok(())
     }
@@ -140,7 +145,7 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
     }
 
     async fn read_chunk0(&mut self) -> FsResult<DataSlice> {
-        if self.failed {
+        if self.failure.is_some() {
             return Err(FsError::common("read-through handle rejected"));
         }
         if self.pos == self.len() {
@@ -157,9 +162,9 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
                 self.probe = Some(probe);
                 // An interrupted authorization must never turn into a silent
                 // bypass on the next read.
-                self.failed = true;
+                self.failure = Some(ReadFailure::Invalid);
                 let result = tokio::time::timeout(p.acquire_timeout, acquire).await;
-                self.failed = false;
+                self.failure = None;
                 match result {
                     Ok(Ok(ch)) if ch.object() == &p.object && ch.offset() == 0 => {
                         self.channel = Some(ch)
@@ -173,9 +178,9 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
             }
         }
         if let Some(ch) = &mut self.channel {
-            self.failed = true;
+            self.failure = Some(ReadFailure::Invalid);
             let result = ch.next_frame().await;
-            self.failed = false;
+            self.failure = None;
             match result {
                 Ok(chunk) => {
                     self.served += chunk.len() as i64;
@@ -189,11 +194,22 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
         if !self.direct_only {
             return Err(FsError::common("read-through session lost"));
         }
+        // Cancellation and a failed direct retry both poison the handle.
+        self.failure = Some(ReadFailure::SourceError);
         self.direct.seek(self.pos).await?;
-        let chunk = self.direct.async_read(None).await?;
+        let chunk = self.direct.async_read(None).await.inspect_err(|err| {
+            self.failure = Some(match err {
+                FsError::Expired(_) | FsError::FileNotFound(_) => ReadFailure::SourceChanged,
+                FsError::IO(e) if e.source.kind() == std::io::ErrorKind::PermissionDenied => {
+                    ReadFailure::Denied
+                }
+                _ => ReadFailure::SourceError,
+            });
+        })?;
         if chunk.is_empty() && self.pos < self.len() {
             return Err(FsError::common("short direct read"));
         }
+        self.failure = None;
         Ok(chunk)
     }
 
@@ -210,14 +226,20 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
     }
 
     async fn complete(&mut self) -> FsResult<()> {
-        if let Some(ch) = &mut self.channel {
-            let _ = ch.close().await;
-        }
+        let close = if let Some(ch) = &mut self.channel {
+            match ch.close().await {
+                Err(reason) => self.fail(reason),
+                Ok(()) => Ok(()),
+            }
+        } else {
+            Ok(())
+        };
         self.probe = None;
         self.acquire = None;
-        self.failed = true;
+        self.failure.get_or_insert(ReadFailure::Invalid);
         self.chunk = DataSlice::Empty;
-        self.direct.complete().await
+        let direct = self.direct.complete().await;
+        close.and(direct)
     }
 }
 
