@@ -165,31 +165,41 @@ fn read_through_never_adopts_a_user_directory() {
 #[test]
 fn read_through_sweep_waits_for_exit_and_resumes_after_restart() {
     let (mut log, fs, m) = logged();
+    worker(&fs);
     for id in 1..=3 {
         let a = claim(&fs, &m, id);
         fs.begin_stage(&a).unwrap();
         assert!(fs.abort_stage(&a).unwrap());
         assert!(!fs.abort_stage(&a).unwrap());
-        assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().waiting, 1);
+        if id == 1 {
+            assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().waiting, 1);
+        }
     }
     assert_eq!(fs.sweep_at(None, 64, 0).unwrap().waiting, 3);
-    fs.fs_dir.write().fills = None;
-    fs.enable_fill_trial(m.clone(), 4, Duration::from_secs(5))
+    log.apply(&fs);
+    let old = fs.retire_fill_trial(1, "s").unwrap();
+    let mut recovered = fresh_log();
+    let mut rec = old
+        .recover_fill_trial(&recovered.js, &log.js.journal_loader())
         .unwrap();
+    let fs = &rec.fs;
+    worker(fs);
     let first = fs.sweep_at(None, 1, i64::MAX).unwrap();
     assert_eq!(first.waiting, 1);
-    log.apply(&fs);
+    recovered.apply(fs);
     assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
     assert!(first.next.is_some());
     let mut cursor = first.next;
     for _ in 0..2 {
         cursor = fs.sweep_at(cursor, 64, i64::MAX).unwrap().next;
-        log.apply(&fs);
+        recovered.apply(fs);
         assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
     }
     assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().removed, 0);
-    let a = claim(&fs, &m, 4);
-    fs.begin_stage(&a).unwrap();
+    let disk = VfsDataset::from_conf("sweep", &disk_conf(&log.dir)).unwrap();
+    assert_eq!(rec.reconcile(&disk, i64::MAX).unwrap(), Publication::Stale);
+    let a = claim(&rec.fs, &m, 4);
+    rec.fs.begin_stage(&a).unwrap();
 }
 
 fn worker(fs: &MasterFilesystem) {
@@ -1272,4 +1282,144 @@ fn read_through_recovery_preserves_new_winner() {
         Publication::Conflict
     );
     assert_eq!(rec.fs.file_status("/cache/object").unwrap().id, winner);
+}
+
+#[test]
+fn read_through_admission_reclaims_slots_and_keeps_bounded_replay() {
+    use curvine_proto::ReadThroughOutcome as Outcome;
+    let (fs, m) = setup();
+    let epoch = fs.fill_epoch(&fs.fs_dir.read()).unwrap();
+    let mut v = ReadView {
+        serving_term: Some(epoch.term),
+        generation: 1,
+        mount: &m,
+        principal: Some("one"),
+        target: "/cache/a",
+        version: "\"v1\"",
+        length: 42,
+        cached: false,
+        worker: 1,
+        session: "s",
+    };
+    let mut r = AcquireReadThroughRequest {
+        request_id: 1,
+        path: v.target.into(),
+        length: v.length,
+        version: v.version.into(),
+        miss: ReadThroughMiss {
+            term: epoch.term,
+            generation: 1,
+            mount_id: 9,
+            fingerprint: m.fingerprint().into(),
+            block_size: m.block_size(),
+        },
+    };
+    let now = Instant::now();
+    let ttl = Duration::from_secs(30);
+    let mut a = Attempts::new(epoch, 1, TRIAL_LIMIT, ttl).unwrap();
+    let owner = a.acquire(now, &v, &r, 1).unwrap();
+    v.target = "/cache/b";
+    r.path = v.target.into();
+    r.request_id = 2;
+    for _ in 0..2000 {
+        assert_eq!(a.acquire(now, &v, &r, 1).err(), Some(Outcome::RtBusy));
+    }
+    drop(owner);
+    for id in 2..TRIAL_LIMIT as u64 {
+        r.request_id = id;
+        drop(a.acquire(now, &v, &r, 1).unwrap());
+    }
+    r.request_id = 1;
+    assert_eq!(
+        a.acquire(now + ttl / 2, &v, &r, 1).err(),
+        Some(Outcome::RtStale)
+    );
+    v.principal = Some("two");
+    drop(a.acquire(now + ttl / 2, &v, &r, 1).unwrap());
+    r.request_id = 2000;
+    assert_eq!(
+        a.acquire(now + ttl / 2, &v, &r, 1).err(),
+        Some(Outcome::RtBusy)
+    );
+    v.principal = Some("one");
+    r.request_id = 1;
+    drop(a.acquire(now + ttl, &v, &r, 1).unwrap());
+    v.principal = Some("two");
+    assert_eq!(
+        a.acquire(now + ttl, &v, &r, 1).err(),
+        Some(Outcome::RtStale)
+    );
+}
+
+#[test]
+fn read_through_sweep_reaps_only_the_stopped_writer() {
+    let (mut log, fs, m) = logged();
+    worker(&fs);
+    let first = claim(&fs, &m, 1);
+    let old = fs.begin_stage(&first).unwrap();
+    drop(first);
+    let live = claim(&fs, &m, 2);
+    let current = fs.begin_stage(&live).unwrap();
+    fs.sweep_at(None, 64, i64::MAX).unwrap();
+    log.apply(&fs);
+    assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
+    assert!(fs
+        .fs_dir
+        .read()
+        .store
+        .get_inode(old, None)
+        .unwrap()
+        .is_none());
+    assert_eq!(fs.begin_stage(&live).unwrap(), current);
+    assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().waiting, 1);
+    drop(live);
+    fs.fs_dir
+        .write()
+        .fills
+        .as_mut()
+        .unwrap()
+        .writers
+        .remove(&current);
+    assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().waiting, 1);
+    assert!(fs
+        .fs_dir
+        .read()
+        .store
+        .get_inode(current, None)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn read_through_sweep_cursor_and_delete_do_not_displace_a_publication() {
+    let (mut log, fs, m) = logged();
+    worker(&fs);
+    for id in 1..=65 {
+        let a = claim(&fs, &m, id);
+        fs.begin_stage(&a).unwrap();
+        drop(a);
+        if id % 10 == 0 {
+            log.apply(&fs);
+        }
+    }
+    let first = fs.sweep_at(None, usize::MAX, 0).unwrap();
+    assert_eq!(first.waiting, 64);
+    assert!(first.next.is_some());
+    assert_eq!(fs.sweep_at(first.next, 64, 0).unwrap().waiting, 1);
+    let live = claim(&fs, &m, 66);
+    let receipt = allocate(&fs, &live);
+    fs.seal_stage(&live, receipt).unwrap();
+    fs.sweep_at(None, 64, i64::MAX).unwrap();
+    assert_eq!(fs.publish_stage(&live).unwrap(), Publication::Unknown);
+    assert!(!fs.exists(live.object.target()).unwrap());
+    log.apply(&fs);
+    assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().removed, 1);
+    assert_eq!(fs.publish_stage(&live).unwrap(), Publication::Unknown);
+    assert!(fs.exists(live.object.target()).unwrap());
+    assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().removed, 0);
+    log.apply(&fs);
+    assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().waiting, 1);
+    assert!(fs.fs_dir.read().take_entries().is_empty());
+    assert_eq!(fs.publish_stage(&live).unwrap(), Publication::Published);
+    assert_eq!(balance(&fs), 42);
 }

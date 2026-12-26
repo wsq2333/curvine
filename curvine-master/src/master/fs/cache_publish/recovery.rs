@@ -162,6 +162,15 @@ impl Recovery {
         {
             return Ok(false);
         }
+        // Receipt of the last batch precedes asynchronous location pruning.
+        // Wait outside both namespace and worker locks before inspecting it.
+        let until = Instant::now() + Duration::from_secs(5);
+        while fs.full_block_reconciles.lock().contains_key(&old.worker) {
+            if Instant::now() >= until {
+                return Err(stale());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let storage = disk.get_and_check_storages();
         if storage.len() != 1
             || storage[0].failed
@@ -281,7 +290,7 @@ impl Recovery {
         }
         if t.deletion.is_some() || has_stages {
             drop(d);
-            fs.sweep_at(None, 64, now)?;
+            fs.sweep_verified(None, 64, now, |id| disk.get_block(id).is_none())?;
             return Ok(Publication::Unknown);
         }
         if result != Publication::Published

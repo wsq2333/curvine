@@ -34,6 +34,14 @@ enum TrialState {
     Reconciling,
 }
 
+const TRIAL_LIMIT: usize = 1024;
+
+struct StageWriter {
+    attempt: String,
+    worker: u32,
+    session: String,
+    lease: Weak<()>,
+}
 pub(crate) struct Trial {
     mount: EligibleMount,
     attempts: Attempts,
@@ -43,6 +51,7 @@ pub(crate) struct Trial {
     deletion: Option<PendingDelete>,
     ttl_ms: i64,
     current: Option<Stage>,
+    writers: std::collections::HashMap<i64, StageWriter>,
     tracker: Weak<Mutex<NewCacheFiles>>,
     eligible: Option<i64>,
 }
@@ -148,7 +157,7 @@ impl MasterFilesystem {
             return err_box!("invalid or duplicate trial mount");
         }
         Self::check_fill_mount(&d, &mount)?;
-        let attempts = Attempts::new(epoch, generation, 64, ttl).ok_or_else(stale)?;
+        let attempts = Attempts::new(epoch, generation, TRIAL_LIMIT, ttl).ok_or_else(stale)?;
         let staging = format!("{root}/{STAGING}");
         if self.mount_table.path_is_under_bind_view(root)
             || self.mount_table.bind_view_source_ancestor(root)?.is_some()
@@ -170,6 +179,7 @@ impl MasterFilesystem {
             deletion: None,
             ttl_ms: i64::try_from(ttl.as_millis()).map_err(|_| stale())?,
             current: None,
+            writers: Default::default(),
             tracker: Arc::downgrade(&self.new_cache_files),
             eligible: None,
         }));
@@ -222,12 +232,8 @@ impl MasterFilesystem {
         {
             return Err(stale());
         }
-        let grant = t
-            .attempts
-            .issue(Instant::now(), v, r)
-            .map_err(|_| stale())?;
         t.attempts
-            .claim(Instant::now(), v, &grant.ticket, parent)
+            .acquire(Instant::now(), v, r, parent)
             .map_err(|_| stale())
     }
 
@@ -380,6 +386,9 @@ impl MasterFilesystem {
         }
         let t = d.trial()?;
         let root = t.staging.clone();
+        if t.writers.len() >= TRIAL_LIMIT {
+            return Err(stale());
+        }
         let expected = t.root_id;
         t.current = None;
         let now = LocalTime::mills() as i64;
@@ -443,6 +452,15 @@ impl MasterFilesystem {
             .get_last_inode()
             .ok_or_else(stale)?
             .id();
+        d.trial()?.writers.insert(
+            inode,
+            StageWriter {
+                attempt: a.id.clone(),
+                worker: a.worker,
+                session: a.session.clone(),
+                lease: a.writer(),
+            },
+        );
         d.trial()?.current = Some(Stage {
             path,
             inode,
@@ -473,6 +491,16 @@ impl MasterFilesystem {
     }
 
     fn sweep_at(&self, cursor: Option<String>, limit: usize, now: i64) -> FsResult<Sweep> {
+        self.sweep_verified(cursor, limit, now, |_| false)
+    }
+
+    fn sweep_verified(
+        &self,
+        cursor: Option<String>,
+        limit: usize,
+        now: i64,
+        absent: impl Fn(i64) -> bool,
+    ) -> FsResult<Sweep> {
         let mut outcome = Sweep::default();
         let mut d = self.fs_dir.write();
         let epoch = self.fill_epoch(&d)?;
@@ -483,13 +511,20 @@ impl MasterFilesystem {
         if t.deletion.is_some() {
             return self.poll_stage_delete(&mut d, epoch);
         }
+        // Even an applied rename still owns the confirmation slot until
+        // the publishing task observes it or releases its capability.
+        if t.attempts.awaiting_publication() {
+            outcome.waiting = 1;
+            outcome.next = cursor;
+            return Ok(outcome);
+        }
         let Some(root_id) = t.root_id else {
             return Ok(outcome);
         };
         let root = t.staging.clone();
         let mount = t.mount.clone();
         let generation = t.attempts.generation();
-        let active = t.attempts.live_writer();
+
         Self::check_fill_mount(&d, &mount)?;
         let parent = raw(&d, &root)?.get_last_inode().ok_or_else(stale)?;
         if parent.id() != root_id || !parent.is_stage_root() {
@@ -533,7 +568,13 @@ impl MasterFilesystem {
                 outcome.quarantined += 1;
                 continue;
             }
-            if active || now < m.deadline {
+            let trial = d.fills.as_deref().ok_or_else(stale)?;
+            let writer = trial.writers.get(&id);
+            // Only the recovery harness can certify a previous endpoint stopped.
+            if writer.map_or(trial.state == TrialState::Running, |w| {
+                w.attempt != name || w.lease.strong_count() != 0
+            }) || now < m.deadline
+            {
                 outcome.waiting += 1;
                 continue;
             }
@@ -544,17 +585,32 @@ impl MasterFilesystem {
                 [] => None,
                 [b] if InodeId::get_id(b.id) == id => {
                     let locs = d.get_locations(b)?;
-                    let [loc] = locs.as_slice() else {
-                        return Err(stale());
-                    };
-                    let wm = self.worker_manager.read();
-                    let w = wm
-                        .get_worker(loc.worker_id)
-                        .filter(|w| w.is_live())
-                        .ok_or_else(stale)?;
-                    let replica = (b.id, loc.worker_id, w.worker_session_id.clone());
-                    saved.blocks.insert(b.id, locs);
-                    Some(replica)
+                    // A completed full report can prune an unwritten allocation
+                    // during recovery. Only a fenced, verified empty disk entry
+                    // permits metadata-only deletion. No credit is fabricated.
+                    if locs.is_empty() && trial.state != TrialState::Running && absent(b.id) {
+                        saved.blocks.insert(b.id, locs);
+                        None
+                    } else {
+                        let [loc] = locs.as_slice() else {
+                            return Err(stale());
+                        };
+                        let wm = self.worker_manager.read();
+                        let w = wm
+                            .get_worker(loc.worker_id)
+                            .filter(|w| w.is_live())
+                            .ok_or_else(stale)?;
+                        if writer.is_some_and(|owner| {
+                            owner.worker != loc.worker_id || owner.session != w.worker_session_id
+                        }) {
+                            drop(wm);
+                            d.halt_fill();
+                            return Err(stale());
+                        }
+                        let replica = (b.id, loc.worker_id, w.worker_session_id.clone());
+                        saved.blocks.insert(b.id, locs);
+                        Some(replica)
+                    }
                 }
                 _ => return Err(stale()),
             };
@@ -633,7 +689,10 @@ impl MasterFilesystem {
                 return Ok(result);
             }
         }
-        d.cleanup_trial()?.deletion = None;
+        let inode = p.inode;
+        let t = d.cleanup_trial()?;
+        t.writers.remove(&inode);
+        t.deletion = None;
         result.waiting = 0;
         result.removed = 1;
         Ok(result)
@@ -900,8 +959,11 @@ impl MasterFilesystem {
         }
 
         // No public rename: both lookups, the final fence and the batch share one guard.
+        let inode = n.id();
         if d.rename(&src, &target, RenameFlags::NO_REPLACE).is_err() {
             d.halt_fill();
+        } else if let Some(t) = d.fills.as_mut() {
+            t.writers.remove(&inode);
         }
         Ok(Unknown)
     }

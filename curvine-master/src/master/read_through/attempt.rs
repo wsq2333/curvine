@@ -16,6 +16,7 @@
 use super::{authority::ReadView, Grants, Outcome, Request, Utils};
 use curvine_config::read_through::ReadObject;
 use std::{
+    collections::{HashSet, VecDeque},
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -52,6 +53,9 @@ pub struct Attempt {
 }
 
 impl Attempt {
+    pub(crate) fn writer(&self) -> Weak<()> {
+        Arc::downgrade(&self.lease)
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -78,6 +82,9 @@ pub struct Attempts {
     generation: u64,
     book: Grants,
     owner: Option<Owner>,
+    replay_limit: usize,
+    replay: HashSet<(String, u64)>,
+    deadlines: VecDeque<(Instant, (String, u64))>,
 }
 
 impl Attempts {
@@ -85,7 +92,10 @@ impl Attempts {
         Some(Self {
             epoch,
             generation,
-            book: Grants::new(capacity, ttl)?,
+            book: Grants::new(1, ttl)?,
+            replay_limit: std::num::NonZeroUsize::new(capacity)?.get(),
+            replay: HashSet::new(),
+            deadlines: VecDeque::new(),
             owner: None,
         })
     }
@@ -118,6 +128,49 @@ impl Attempts {
         Ok(())
     }
 
+    // Only the trial uses this single-slot book. Preserve replay protection
+    // without pinning a finished grant, the object path or a worker session.
+    fn reap(&mut self, now: Instant) {
+        while self
+            .deadlines
+            .front()
+            .is_some_and(|(until, _)| *until <= now)
+        {
+            if let Some((_, key)) = self.deadlines.pop_front() {
+                self.replay.remove(&key);
+            }
+        }
+        if let Some(o) = self.owner.take() {
+            self.book.finish(&o.ticket);
+        }
+        self.book.expire(now);
+        if let Some((until, ticket)) = self.book.expiry.front() {
+            if let Some(e) = self.book.entries.get(ticket).filter(|e| e.finished) {
+                let key = (e.principal.clone(), e.request.request_id);
+                self.replay.insert(key.clone());
+                self.deadlines.push_back((*until, key));
+                self.book.entries.clear();
+                self.book.requests.clear();
+                self.book.paths.clear();
+                self.book.expiry.clear();
+            }
+        }
+    }
+
+    pub(crate) fn acquire(
+        &mut self,
+        now: Instant,
+        v: &ReadView<'_>,
+        r: &Request,
+        parent: i64,
+    ) -> Result<Attempt, Outcome> {
+        let grant = self.issue(now, v, r)?;
+        self.claim(now, v, &grant.ticket, parent).inspect_err(|_| {
+            self.book.finish(&grant.ticket);
+            self.reap(now);
+        })
+    }
+
     pub fn issue(
         &mut self,
         now: Instant,
@@ -125,13 +178,19 @@ impl Attempts {
         r: &Request,
     ) -> Result<super::Grant, Outcome> {
         self.validate(v)?;
-        if self
-            .owner
-            .as_ref()
-            .is_some_and(|o| o.lease.strong_count() == 0)
-        {
-            let owner = self.owner.take().unwrap();
-            self.book.finish(&owner.ticket);
+        if self.live_writer() {
+            return Err(Outcome::RtBusy);
+        }
+        self.reap(now);
+        let key = (
+            v.principal.ok_or(Outcome::RtDenied)?.to_owned(),
+            r.request_id,
+        );
+        if self.replay.contains(&key) {
+            return Err(Outcome::RtStale);
+        }
+        if self.replay.len() >= self.replay_limit {
+            return Err(Outcome::RtBusy);
         }
         let reply = v.acquire(&mut self.book, now, r);
         let why = reply.outcome();
@@ -177,6 +236,14 @@ impl Attempts {
         self.owner
             .as_ref()
             .is_some_and(|o| o.lease.ptr_eq(&Arc::downgrade(&a.lease)) && o.ticket == a.ticket)
+    }
+
+    pub(crate) fn awaiting_publication(&self) -> bool {
+        self.live_writer()
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|o| o.phase == Phase::Publishing)
     }
 
     pub fn live_writer(&self) -> bool {
@@ -343,9 +410,10 @@ mod tests {
         r.request_id += 1;
         r.miss.generation += 1;
         v.generation += 1;
-        let g = a.issue(now + ttl, &v, &r).unwrap();
-        assert!(a.claim(now + ttl, &v, &g.ticket, 1).is_err());
+        assert_eq!(a.issue(now + ttl, &v, &r).err(), Some(Outcome::RtBusy));
+        assert!(a.book.paths.is_empty());
         drop(owner);
+        let g = a.issue(now + ttl, &v, &r).unwrap();
         let b = a.claim(now + ttl, &v, &g.ticket, 1).unwrap();
         a.book.finish("obsolete");
         assert_eq!(a.phase(now + ttl, epoch, &b), Ok(Phase::Claimed));
