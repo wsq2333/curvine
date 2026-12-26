@@ -13,6 +13,8 @@
 // limitations under the License.
 
 //! Volatile read-only grants. The owner serializes calls and supplies monotonic time.
+#[cfg(feature = "read-through-poc")]
+pub mod attempt;
 pub mod authority;
 use curvine_proto::{
     AcquireReadThroughRequest as Request, ReadThroughGrant as Grant, ReadThroughOutcome as Outcome,

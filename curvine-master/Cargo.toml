@@ -9,6 +9,7 @@ description = "Curvine master metadata service."
 
 [features]
 default = []
+read-through-poc = []
 fault-injection = ["curvine-fault/http-server", "curvine-raft/fault-injection"]
 
 [dependencies]
