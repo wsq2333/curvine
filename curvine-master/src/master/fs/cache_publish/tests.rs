@@ -151,3 +151,26 @@ fn read_through_never_adopts_a_user_directory() {
     assert!(fs.enable_fill_trial(m, 1, Duration::from_secs(5)).is_err());
     assert!(fs.exists(p).unwrap());
 }
+
+#[test]
+fn read_through_sweep_waits_for_exit_and_resumes_after_restart() {
+    let (fs, m) = setup();
+    for id in 1..=3 {
+        let a = claim(&fs, &m, id);
+        fs.begin_stage(&a).unwrap();
+        assert!(fs.abort_stage(&a).unwrap());
+        assert!(!fs.abort_stage(&a).unwrap());
+        assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().waiting, 1);
+    }
+    assert_eq!(fs.sweep_at(None, 64, 0).unwrap().waiting, 3);
+    fs.fs_dir.write().fills = None;
+    fs.enable_fill_trial(m.clone(), 4, Duration::from_secs(5))
+        .unwrap();
+    let first = fs.sweep_at(None, 1, i64::MAX).unwrap();
+    assert_eq!(first.removed, 1);
+    assert!(first.next.is_some());
+    assert_eq!(fs.sweep_at(first.next, 64, i64::MAX).unwrap().removed, 2);
+    assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().removed, 0);
+    let a = claim(&fs, &m, 4);
+    fs.begin_stage(&a).unwrap();
+}

@@ -372,3 +372,96 @@ impl MasterFilesystem {
         Ok(inode)
     }
 }
+
+#[derive(Default, Debug)]
+pub struct Sweep {
+    pub next: Option<String>,
+    pub removed: usize,
+    pub waiting: usize,
+    pub quarantined: usize,
+}
+impl MasterFilesystem {
+    /// Revocation is immediate. The task must also drop its capability after
+    /// stopping the writer, before any deletion is scheduled.
+    pub fn abort_stage(&self, a: &Attempt) -> FsResult<bool> {
+        Ok(self.fs_dir.write().trial()?.attempts.abort(a))
+    }
+
+    pub fn sweep_stages(&self, cursor: Option<String>, limit: usize) -> FsResult<Sweep> {
+        self.sweep_at(cursor, limit, LocalTime::mills() as i64)
+    }
+
+    fn sweep_at(&self, cursor: Option<String>, limit: usize, now: i64) -> FsResult<Sweep> {
+        let mut outcome = Sweep::default();
+        let mut d = self.fs_dir.write();
+        let epoch = self.fill_epoch(&d)?;
+        let t = d.trial()?;
+        if epoch != t.attempts.epoch {
+            return Err(stale());
+        }
+        let Some(root_id) = t.root_id else {
+            return Ok(outcome);
+        };
+        let root = t.staging.clone();
+        let mount = t.mount.clone();
+        let active = t.attempts.live_writer();
+        Self::check_fill_mount(&d, &mount)?;
+        let parent = raw(&d, &root)?.get_last_inode().ok_or_else(stale)?;
+        if parent.id() != root_id || !parent.is_stage_root() {
+            return Err(stale());
+        }
+        let dir = parent.as_dir_ref()?;
+        let opts = ListOptions {
+            limit: Some(limit.clamp(1, 64)),
+            start_after: cursor,
+        };
+        let (items, more) = dir.list_options(&opts);
+        let candidates: Vec<_> = items
+            .into_iter()
+            .map(|n| (n.name().to_owned(), n.id()))
+            .collect();
+        if more {
+            outcome.next = candidates.last().map(|(name, _)| name.clone());
+        }
+        let mut deleted = Vec::new();
+        let result = (|| -> FsResult<()> {
+            for (name, id) in candidates {
+                let inp = raw(&d, &format!("{root}/{name}"))?;
+                let n = inp.get_last_inode().ok_or_else(stale)?;
+                let Some(m) = Marker::read(n.as_ref()) else {
+                    outcome.quarantined += 1;
+                    continue;
+                };
+                if n.id() != id
+                    || m.attempt != name
+                    || m.root != root_id
+                    || m.mount != mount.info().mount_id
+                    || m.fingerprint != mount.fingerprint()
+                    || m.deadline < m.created
+                    || !below(&mount.info().cv_path, &m.target)
+                    || inp.get_inode(-2).is_none_or(|p| p.id() != root_id)
+                    || n.as_file_ref()?.nlink != 1
+                    || raw(&d, &m.target)?
+                        .get_last_inode()
+                        .is_some_and(|p| p.id() == id)
+                {
+                    outcome.quarantined += 1;
+                    continue;
+                }
+                if active || now < m.deadline {
+                    outcome.waiting += 1;
+                    continue;
+                }
+                deleted.push(d.delete(&inp, false)?);
+                outcome.removed += 1;
+            }
+            Ok(())
+        })();
+        drop(d);
+        for del in deleted {
+            self.remove_worker_blocks(&del)
+        }
+        result?;
+        Ok(outcome)
+    }
+}

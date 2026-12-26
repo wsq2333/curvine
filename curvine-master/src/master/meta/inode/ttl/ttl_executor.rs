@@ -109,6 +109,16 @@ impl InodeTtlExecutor {
         // report `handled` with zero reclaimed bytes even when it has no TTL,
         // so eviction drops it from the candidate set without counting it as
         // progress. Blocks stay allocated until a purge reclaims them.
+        #[cfg(feature = "read-through-poc")]
+        if self
+            .filesystem
+            .fs_dir()
+            .read()
+            .check_stage_id(&inode)
+            .is_err()
+        {
+            return Ok((false, inode, 0));
+        }
         if inode.is_trash_entry() {
             debug!("skip ttl action for trash entry inode_id={}", inode_id);
             return Ok((true, inode, 0));
