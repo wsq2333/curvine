@@ -92,7 +92,23 @@ impl EligibleMount {
         if path.full_path() != target {
             return None;
         }
-        m.get_ufs_path(&path).ok()
+        let source = m.get_ufs_path(&path).ok()?;
+        // Path::new folds repeated slashes. Verify the mapping against
+        // the original root and target before trusting the resulting URI.
+        let root = m.ufs_path.strip_suffix('/').unwrap_or(&m.ufs_path);
+        if source.full_path().strip_prefix(root)?.strip_prefix('/')? != relative {
+            return None;
+        }
+        // OpenDAL trims the *whole* key, not each component. In particular
+        // "prefix/ a" is valid while " a" would address another object.
+        let key = source.path().strip_prefix('/')?;
+        if key.trim() != key
+            || key.split('/').any(|s| matches!(s, "" | "." | ".."))
+            || key.contains(['%', '?', '#', '\\', '\0'])
+        {
+            return None;
+        }
+        Some(source)
     }
 
     pub fn info(&self) -> &MountInfo {
@@ -225,6 +241,42 @@ impl ReadObject {
 mod tests {
     use super::*;
     use curvine_model::AccessMode;
+    #[test]
+    fn read_through_key_preserves_the_mount_root() {
+        let mut m = MountInfo {
+            cv_path: "/cache".into(),
+            auto_cache: true,
+            replicas: Some(1),
+            block_size: Some(1 << 20),
+            provider: Some(Provider::Opendal),
+            ..Default::default()
+        };
+        let policy = ReadPolicy {
+            enabled: true,
+            immutable: true,
+            direct_ufs: true,
+        };
+        for (root, valid) in [
+            ("s3://bucket/root", true),
+            ("s3://bucket/root/", true),
+            ("s3://bucket//root", false),
+            ("s3://bucket/../root", false),
+            ("s3://bucket/ root", false),
+            ("s3://bucket/%2Froot", false),
+        ] {
+            m.ufs_path = root.into();
+            let mount = policy
+                .validate(&m, &MasterConf::default())
+                .unwrap()
+                .unwrap();
+            let path = mount.source_path("/cache/ a");
+            assert_eq!(path.is_some(), valid, "{root}");
+            if let Some(p) = path {
+                assert_eq!(p.full_path(), "s3://bucket/root/ a");
+            }
+        }
+    }
+
     #[test]
     fn read_through_block_boundary_and_default_off() {
         let limits = MasterConf::default();

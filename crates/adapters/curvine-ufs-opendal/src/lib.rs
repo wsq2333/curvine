@@ -486,6 +486,12 @@ impl OpendalFileSystem {
         {
             return err_box!("read-through operator does not match source");
         }
+        // Compare the exact key sent to stat, range reads and streams.
+        // Never substitute a normalized name for an authorized object.
+        let key = self.get_object_path(path)?;
+        if key.is_empty() || opendal::raw::normalize_path(&key) != key {
+            return err_box!("read-through requires a lossless object key");
+        }
         self.open_inner(path, true).await
     }
 

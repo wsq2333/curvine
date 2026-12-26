@@ -60,11 +60,17 @@ impl ReadView<'_> {
         {
             return Err(Outcome::RtStale);
         }
-        if self.cached {
-            return Err(Outcome::RtHit);
-        }
-        if self.mount.route(self.length, 0, true) != Route::Proxy {
-            return Err(Outcome::RtBypass);
+        if self.cached || self.mount.route(self.length, 0, true) != Route::Proxy {
+            // These shortcuts skip ReadObject::resolve. Never redirect an
+            // ambiguous name to another read path.
+            self.mount
+                .source_path(self.target)
+                .ok_or(Outcome::RtDenied)?;
+            return Err(if self.cached {
+                Outcome::RtHit
+            } else {
+                Outcome::RtBypass
+            });
         }
         ReadObject::resolve(
             self.mount,

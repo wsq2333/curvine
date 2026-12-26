@@ -506,6 +506,112 @@ async fn read_through_mount_origin_is_not_interchangeable() {
     other_http.abort();
 }
 
+#[tokio::test]
+async fn read_through_rejects_ambiguous_keys_before_stat() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = requests.clone();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(move |method: Method, headers: HeaderMap, uri: Uri| {
+        let observed = observed.clone();
+        async move {
+            let key = uri.path().strip_prefix("/probe-bucket/").unwrap();
+            observed
+                .lock()
+                .unwrap()
+                .push((method.clone(), key.to_owned()));
+            let mut res = Response::builder()
+                .header("etag", TAG)
+                .header("content-length", key.len())
+                .header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT");
+            if method == Method::HEAD {
+                return res.body(Body::empty()).unwrap();
+            }
+            assert_eq!(headers.get("if-match").unwrap(), TAG);
+            if headers.contains_key("range") {
+                res = res.status(206).header(
+                    "content-range",
+                    format!("bytes 0-{}/{}", key.len() - 1, key.len()),
+                );
+            }
+            res.body(Body::from(key.to_owned())).unwrap()
+        }
+    });
+    let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mount = mounted(&url);
+    let src = proxy(&url);
+    let mut book = Grants::new(8, TIMEOUT).unwrap();
+    for bad in [
+        "a ",
+        " a",
+        "a\t",
+        "a\u{3000}",
+        "a//b",
+        "a/../b",
+        "a/./b",
+        "a%20",
+        "a?x",
+        "a#b",
+        "a/",
+        "",
+    ] {
+        let target = format!("/cache/{bad}");
+        let mut auth = view(&mount, &target);
+        let req = request(&mount, &target, 1);
+        for cached in [false, true] {
+            auth.cached = cached;
+            let reply = auth.acquire(&mut book, Clock::now(), &req);
+            assert_eq!(reply.outcome, Outcome::RtDenied as i32, "{bad:?}");
+            assert!(reply.grant.is_none());
+        }
+        assert!(src.open(&target).await.is_err(), "{bad:?}");
+    }
+    // Independently exercise the adapter's last guard, without a ReadObject.
+    let UfsFileSystem::Opendal(op) = UfsFileSystem::with_mount(mount.info()).unwrap() else {
+        unreachable!()
+    };
+    for bad in ["a ", " a", "a\t", "a\u{3000}"] {
+        let path = Path::new(format!("{ROOT}/{bad}")).unwrap();
+        assert!(op.open_read_through(&path).await.is_err());
+    }
+    assert!(requests.lock().unwrap().is_empty());
+
+    for (root, name, key) in [
+        ("", "a", "a"),
+        ("", "a b", "a%20b"),
+        ("", "中", "%E4%B8%AD"),
+        ("/prefix/", " a", "prefix/%20a"),
+    ] {
+        let mut info = mount.info().clone();
+        info.ufs_path.push_str(root);
+        let mount = eligible(info);
+        let target = format!("/cache/{name}");
+        let mut auth = view(&mount, &target);
+        auth.length = key.len() as i64;
+        let mut req = request(&mount, &target, 1);
+        req.length = auth.length;
+        let mut book = Grants::new(2, TIMEOUT).unwrap();
+        let ticket = auth
+            .acquire(&mut book, Clock::now(), &req)
+            .grant
+            .unwrap()
+            .ticket;
+        let obj = auth.claim(&mut book, Clock::now(), &ticket).unwrap();
+        let src = ReadThroughSource::new(mount, 1).unwrap();
+        let mut r = src.open(obj.target()).await.unwrap();
+        assert!(obj.matches(src.origin().0, 1, &r));
+        assert_eq!(r.read_as_string().await.unwrap(), key);
+        assert_eq!(
+            std::mem::take(&mut *requests.lock().unwrap()),
+            [
+                (Method::HEAD, key.to_owned()),
+                (Method::GET, key.to_owned())
+            ]
+        );
+    }
+    http.abort();
+}
+
 fn properties(url: &str) -> std::collections::HashMap<String, String> {
     [
         ("s3.endpoint_url", url),
