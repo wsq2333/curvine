@@ -118,14 +118,13 @@ impl Recovery {
     fn inventory(&mut self, disk: &VfsDataset) -> FsResult<bool> {
         let fs = &self.fs;
         let old = &self.old;
-        let addr = {
+        {
             let wm = fs.worker_manager.read();
             let w = wm.get_worker(old.worker).ok_or_else(stale)?;
             if !w.is_live() || w.worker_session_id != old.session {
                 return Err(stale());
             }
-            w.address.clone()
-        };
+        }
         let mut blocks = Vec::new();
         for b in disk.all_blocks() {
             if b.is_quarantined() || b.is_transitioning() {
@@ -144,9 +143,12 @@ impl Recovery {
         }
         self.round = self.round.checked_add(1).ok_or_else(stale)?;
         let cluster = curvine_config::ClusterConf::default().cluster_id;
-        let reply = fs.block_report(
+        // The recovery caller reserved generation zero. Real queued jobs
+        // start at one. A duplicate round cannot stand in for an actual prune.
+        let mut pruned = false;
+        let reply = fs.block_report_with(
             BlockReportList {
-                cluster_id: cluster.clone(),
+                cluster_id: cluster,
                 worker_id: old.worker,
                 full_report: true,
                 report_id: self.round,
@@ -155,22 +157,22 @@ impl Recovery {
                 blocks,
             },
             None,
+            |fs, worker, ids, _| {
+                fs.reconcile_full_block_report(worker, 0, ids)?;
+                pruned = true;
+                Ok(())
+            },
         )?;
-        if reply.restart_full_report
-            || !reply.delete_blocks.is_empty()
-            || fs.full_report_completed_round(old.worker) != Some(self.round)
-        {
+        if !pruned || reply.restart_full_report || !reply.delete_blocks.is_empty() {
             return Ok(false);
         }
-        // Receipt of the last batch precedes asynchronous location pruning.
-        // Wait outside both namespace and worker locks before inspecting it.
-        let until = Instant::now() + Duration::from_secs(5);
-        while fs.full_block_reconciles.lock().contains_key(&old.worker) {
-            if Instant::now() >= until {
-                return Err(stale());
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        Ok(true)
+    }
+
+    fn confirm_capacity(&self, disk: &VfsDataset) -> FsResult<bool> {
+        let old = &self.old;
+        let fs = &self.fs;
+        let cluster = curvine_config::ClusterConf::default().cluster_id;
         let storage = disk.get_and_check_storages();
         if storage.len() != 1
             || storage[0].failed
@@ -180,12 +182,12 @@ impl Recovery {
             return Err(stale());
         }
         let mut wm = fs.worker_manager.write();
-        if wm
+        let addr = wm
             .get_worker(old.worker)
-            .is_none_or(|w| w.worker_session_id != old.session)
-        {
-            return Err(stale());
-        }
+            .filter(|w| w.is_live() && w.worker_session_id == old.session)
+            .ok_or_else(stale)?
+            .address
+            .clone();
         let commands = wm.heartbeat(
             &cluster,
             HeartbeatStatus::Running,
@@ -232,9 +234,43 @@ impl Recovery {
             self.fs.sweep_at(None, 1, now)?;
             return Ok(Publication::Unknown);
         }
-        if !self.inventory(disk)? {
+        // Never borrow an async job's result. Invalidation removes this
+        // idle entry, and an async successor advances it to a nonzero
+        // generation. Neither can be mistaken for a successful empty prune.
+        let worker = self.old.worker;
+        let registry = self.fs.full_block_reconciles.clone();
+        {
+            let mut jobs = registry.lock();
+            if jobs.contains_key(&worker) {
+                return Ok(Publication::Unknown);
+            }
+            jobs.insert(
+                worker,
+                FullBlockReconcileState {
+                    generation: 0,
+                    running: false,
+                    pending: None,
+                },
+            );
+        }
+        let result = self.inventory(disk);
+        let mut jobs = registry.lock();
+        if !jobs.get(&worker).is_some_and(|job| job.generation == 0) {
+            return Err(stale());
+        }
+        jobs.remove(&worker);
+        if !result? || self.fs.full_report_completed_round(worker) != Some(self.round) {
             return Ok(Publication::Unknown);
         }
+        Self::check_epoch(&self.fs, &self.fs.fs_dir.read(), self.epoch, &self.old)?;
+        if !self.confirm_capacity(disk)? {
+            return Ok(Publication::Unknown);
+        }
+        // Keep the generation guard across the last session and epoch checks.
+        self.finish_recovery(disk, now)
+    }
+
+    fn finish_recovery(&mut self, disk: &VfsDataset, now: i64) -> FsResult<Publication> {
         let old = &self.old;
         let fs = &self.fs;
         let mut d = fs.fs_dir.write();

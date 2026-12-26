@@ -1537,6 +1537,9 @@ impl JournalLoader {
         }
         self.check_fill_replay()
     }
+    pub(crate) fn fill_commit_index(&self) -> u64 {
+        self.log_store.hard_state().commit
+    }
     pub(crate) fn check_fill_replay(&self) -> CommonResult<()> {
         let committed = self.log_store.hard_state().commit;
         if self.ignore_reply_error

@@ -3316,6 +3316,20 @@ impl MasterFilesystem {
         list: BlockReportList,
         replication_handler: Option<MasterReplicationHandler>,
     ) -> FsResult<BlockReportResult> {
+        self.block_report_with(list, replication_handler, Self::submit_full_block_reconcile)
+    }
+
+    fn block_report_with(
+        &self,
+        list: BlockReportList,
+        replication_handler: Option<MasterReplicationHandler>,
+        reconcile: impl FnOnce(
+            &Self,
+            u32,
+            HashSet<i64>,
+            Option<MasterReplicationHandler>,
+        ) -> FsResult<()>,
+    ) -> FsResult<BlockReportResult> {
         // A report from another cluster must be rejected before any of it is
         // applied, the allocator floor included: heartbeats already refuse such a
         // worker, and a foreign payload must not be able to move this cluster's
@@ -3630,11 +3644,7 @@ impl MasterFilesystem {
         };
         let applied = (|| -> FsResult<()> {
             if let Some(reported_blocks) = full_reported_blocks {
-                self.submit_full_block_reconcile(
-                    list.worker_id,
-                    reported_blocks,
-                    replication_handler,
-                )?;
+                reconcile(self, list.worker_id, reported_blocks, replication_handler)?;
             }
             self.apply_block_report_batch(batch)
         })();
@@ -4572,6 +4582,14 @@ impl MasterFilesystem {
             let mut fs_dir = self.fs_dir.write();
             if !validate()? {
                 return Ok(false);
+            }
+            #[cfg(all(test, feature = "read-through-poc"))]
+            if fs_dir
+                .fills
+                .as_mut()
+                .is_some_and(|t| std::mem::take(&mut t.fail_location_write))
+            {
+                return err_box!("injected recovery location write failure");
             }
             fs_dir.block_report(chunk)?;
         }

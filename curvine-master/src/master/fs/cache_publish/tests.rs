@@ -849,7 +849,6 @@ fn read_through_session_mount_and_epoch_fence_sealed_files() {
 struct TrialLog {
     js: Option<JournalSystem>,
     dir: std::path::PathBuf,
-    index: u64,
 }
 impl Drop for TrialLog {
     fn drop(&mut self) {
@@ -877,25 +876,17 @@ fn logged_storage(storage: Option<StorageType>) -> (TrialLog, MasterFilesystem, 
         let d = fs.fs_dir.read();
         d.journal_writer.log_mount(&d, m.info().clone()).unwrap();
     }
-    (
-        TrialLog {
-            js: Some(js),
-            dir,
-            index: 0,
-        },
-        fs,
-        m,
-    )
+    (TrialLog { js: Some(js), dir }, fs, m)
 }
 impl TrialLog {
     fn js(&self) -> &JournalSystem {
         self.js.as_ref().unwrap()
     }
     fn apply_ops(&mut self, ops: Vec<JournalEntry>) {
-        self.index += 1;
-        self.js()
-            .journal_loader()
-            .apply_fill_batch(self.index, self.js().master_monitor().term(), true, ops)
+        let loader = self.js().journal_loader();
+        let next = loader.fill_commit_index().checked_add(1).unwrap();
+        loader
+            .apply_fill_batch(next, self.js().master_monitor().term(), true, ops)
             .unwrap();
     }
     fn apply(&mut self, fs: &MasterFilesystem) {
@@ -1043,11 +1034,7 @@ fn fresh_log() -> TrialLog {
     fs.master_monitor.set_role_for_test(RoleState::Leader);
     fs.master_monitor.set_term_for_test(8);
     fs.master_monitor.set_applied_term_for_test(8);
-    TrialLog {
-        js: Some(js),
-        dir,
-        index: 1,
-    }
+    TrialLog { js: Some(js), dir }
 }
 
 fn disk_conf(root: &std::path::Path) -> curvine_config::ClusterConf {
@@ -1272,6 +1259,123 @@ fn read_through_recovery_ignores_uncommitted_tail_and_fences_old_term() {
     rec.fs.master_monitor.set_applied_term_for_test(9);
     assert!(rec.reconcile(&disk, i64::MAX).is_err());
     assert!(rec.fs.fill_generation().is_err());
+}
+
+#[test]
+fn read_through_recovery_needs_this_round_to_prune_successfully() {
+    let (mut source, fs, m) = logged();
+    worker(&fs);
+    source.apply(&fs);
+    let dst = fresh_log();
+    let mut rec = fs
+        .retire_fill_trial(1, "s")
+        .unwrap()
+        .recover_fill_trial(dst.js(), &source.js().journal_loader())
+        .unwrap();
+    let disk = VfsDataset::from_conf("empty", &disk_conf(&source.dir)).unwrap();
+    worker(&rec.fs);
+    let block = InodeId::create_block_id(999, 1).unwrap();
+    {
+        let mut d = rec.fs.fs_dir.write();
+        d.add_block_location(block, BlockLocation::with_id(1))
+            .unwrap();
+        d.fills.as_mut().unwrap().fail_location_write = true;
+    }
+    let locations = || rec.fs.fs_dir.read().get_worker_block_ids(1).unwrap();
+    assert_eq!(locations(), vec![block]);
+    let failure = rec.reconcile(&disk, i64::MAX).unwrap_err();
+    assert!(failure
+        .to_string()
+        .contains("injected recovery location write failure"));
+    assert!(rec.fs.fill_generation().is_err());
+    assert_eq!(
+        rec.fs.fs_dir.read().get_worker_block_ids(1).unwrap(),
+        vec![block]
+    );
+    assert!(rec.fs.full_block_reconciles.lock().is_empty());
+
+    // Invalidation between classification and prune must not count as an
+    // empty success, even if block_report acknowledges the batch.
+    let other = rec.fs.clone();
+    let (release, gate) = mpsc::channel();
+    *other.block_report_apply_gate.lock() = Some(gate);
+    let invalidate = std::thread::spawn(move || {
+        let limit = Instant::now() + Duration::from_secs(4);
+        while other.block_report_apply_gate.lock().is_some() {
+            assert!(Instant::now() < limit);
+            std::thread::yield_now();
+        }
+        other.invalidate_full_block_reconcile(1);
+        release.send(()).unwrap();
+    });
+    assert!(rec.reconcile(&disk, i64::MAX).is_err());
+    invalidate.join().unwrap();
+    assert!(rec.fs.fill_generation().is_err());
+    assert_eq!(
+        rec.fs.fs_dir.read().get_worker_block_ids(1).unwrap(),
+        vec![block]
+    );
+    assert_eq!(rec.reconcile(&disk, i64::MAX).unwrap(), Publication::Stale);
+    assert!(rec
+        .fs
+        .fs_dir
+        .read()
+        .get_worker_block_ids(1)
+        .unwrap()
+        .is_empty());
+    claim(&rec.fs, &m, 1);
+}
+
+#[test]
+fn read_through_recovery_resumes_after_another_restart_at_delete_commit() {
+    let (mut source, fs, m) = logged();
+    worker(&fs);
+    source.apply(&fs);
+    for id in 1..=2 {
+        let a = claim(&fs, &m, id);
+        fs.begin_stage(&a).unwrap();
+        source.apply(&fs);
+    }
+    assert_eq!(source.js().journal_loader().fill_commit_index(), 3);
+    let mut first = fresh_log();
+    let mut rec = fs
+        .retire_fill_trial(1, "s")
+        .unwrap()
+        .recover_fill_trial(first.js(), &source.js().journal_loader())
+        .unwrap();
+    worker(&rec.fs);
+    let disk = VfsDataset::from_conf("restart", &disk_conf(&source.dir)).unwrap();
+    assert_eq!(
+        rec.reconcile(&disk, i64::MAX).unwrap(),
+        Publication::Unknown
+    );
+    first.apply(&rec.fs);
+    assert_eq!(first.js().journal_loader().fill_commit_index(), 4);
+    let mut second = fresh_log();
+    let mut next = rec
+        .fs
+        .retire_fill_trial(1, "s")
+        .unwrap()
+        .recover_fill_trial(second.js(), &first.js().journal_loader())
+        .unwrap();
+    worker(&next.fs);
+    assert_eq!(
+        next.reconcile(&disk, i64::MAX).unwrap(),
+        Publication::Unknown
+    );
+    second.apply(&next.fs);
+    assert_eq!(second.js().journal_loader().fill_commit_index(), 5);
+    assert_eq!(
+        next.reconcile(&disk, i64::MAX).unwrap(),
+        Publication::Unknown
+    );
+    for _ in 0..2 {
+        assert_eq!(next.reconcile(&disk, i64::MAX).unwrap(), Publication::Stale);
+        assert_eq!(next.fs.fill_generation().unwrap(), 3);
+        assert!(next.fs.fs_dir.read().take_entries().is_empty());
+        assert_eq!(balance(&next.fs), 0);
+    }
+    claim(&next.fs, &m, 3);
 }
 
 #[test]

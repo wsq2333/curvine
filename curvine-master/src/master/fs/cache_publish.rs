@@ -48,6 +48,8 @@ pub(crate) struct Trial {
     staging: String,
     root_id: Option<i64>,
     state: TrialState,
+    #[cfg(test)]
+    pub(super) fail_location_write: bool,
     deletion: Option<PendingDelete>,
     ttl_ms: i64,
     current: Option<Stage>,
@@ -176,6 +178,7 @@ impl MasterFilesystem {
             staging,
             root_id,
             state,
+            fail_location_write: false,
             deletion: None,
             ttl_ms: i64::try_from(ttl.as_millis()).map_err(|_| stale())?,
             current: None,
