@@ -23,6 +23,8 @@ use std::ops::Range;
 
 #[derive(Default, Clone, Debug)]
 pub(super) struct Counts {
+    pub replaced: bool,
+    pub rejected: usize,
     pub heads: usize,
     pub gets: usize,
     pub conditional: usize,
@@ -58,11 +60,12 @@ impl Origin {
             let deny = reject.clone();
             async move {
                 let len = data.len();
+                let mut stats = counts.lock();
+                let etag = if stats.replaced { "\"v2\"" } else { TAG };
                 let mut res = Response::builder()
-                    .header("etag", TAG)
+                    .header("etag", etag)
                     .header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
                     .header("accept-ranges", "bytes");
-                let mut stats = counts.lock();
                 if method == Method::GET {
                     stats.gets += 1;
                     if deny.load(Ordering::Acquire) {
@@ -81,7 +84,8 @@ impl Origin {
                 }
                 assert_eq!(method, Method::GET);
                 if let Some(tag) = headers.get("if-match") {
-                    if tag != TAG {
+                    if tag != etag {
+                        stats.rejected += 1;
                         return res.status(412).body(Body::empty()).unwrap();
                     }
                     stats.conditional += 1;
@@ -107,7 +111,11 @@ impl Origin {
                         format!("bytes {}-{}/{len}", span.start, span.end - 1),
                     );
                 }
-                let out = data.slice(span.clone());
+                let out = if stats.replaced {
+                    Bytes::from(vec![0xff; span.len()])
+                } else {
+                    data.slice(span.clone())
+                };
                 stats.ranges.push(span);
                 res.header("content-length", out.len())
                     .body(Body::from(out))

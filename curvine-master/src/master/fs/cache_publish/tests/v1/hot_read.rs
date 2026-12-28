@@ -179,7 +179,7 @@ impl Endpoint {
     }
 }
 
-struct Hot {
+pub(super) struct Hot {
     master: InetAddr,
     trace: Arc<Mutex<Trace>>,
     refuse: Arc<AtomicBool>,
@@ -195,7 +195,8 @@ impl Drop for Hot {
 }
 
 impl Hot {
-    async fn start(t: &Trial) -> Self {
+    pub(super) async fn start(t: &Trial) -> Self {
+        Worker::init_read_through_test(disk_conf(&t.log.dir), t.store.clone()).unwrap();
         let refuse = Arc::new(AtomicBool::new(false));
         let master = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = InetAddr::new("127.0.0.1", master.local_addr().unwrap().port());
@@ -233,7 +234,7 @@ impl Hot {
         }
     }
 
-    async fn stop(mut self) {
+    pub(super) async fn stop(mut self) {
         for server in self.servers.drain(..) {
             server.abort();
             assert!(server.await.unwrap_err().is_cancelled());
@@ -284,7 +285,7 @@ impl Hot {
         (trace, gets, got_hint, result)
     }
 
-    fn assert_hit(&self, t: &Trial) {
+    pub(super) fn assert_hit(&self, t: &Trial) {
         let file = t.fs.get_block_locations(TARGET).unwrap();
         let expected = (
             file.status.id,
@@ -312,17 +313,38 @@ fn read_through_fresh_sdk() {
                 .build()
                 .unwrap();
             let mut t = Trial::new(&rt, len);
-            Worker::init_read_through_test(disk_conf(&t.log.dir), t.store.clone()).unwrap();
             let hot = rt.block_on(Hot::start(&t));
 
-            // Positive control for the legacy hint sink and UFS source counters.
-            let (trace, gets, hint, result) = hot.ordinary(&t);
-            result.unwrap();
-            assert!(hint && gets > 0 && trace.reads.is_empty() && trace.unexpected.is_empty());
-            *t.origin.counts.lock() = Default::default();
+            // Both unset and explicitly disabled use ordinary auto-cache.
+            let off = curvine_config::read_through::ReadPolicy::default();
+            for policy in [
+                off,
+                curvine_config::read_through::ReadPolicy {
+                    enabled: false,
+                    immutable: true,
+                    direct_ufs: true,
+                },
+            ] {
+                assert!(policy
+                    .validate(t.mount.info(), &Default::default())
+                    .unwrap()
+                    .is_none());
+                let (trace, gets, hint, result) = hot.ordinary(&t);
+                result.unwrap();
+                assert!(hint && gets > 0 && trace.reads.is_empty() && trace.unexpected.is_empty());
+                *t.origin.counts.lock() = Default::default();
+                assert_eq!(t.fills.peak_bytes(), 0);
+            }
 
-            let written = rt.block_on(t.cold(1, false));
-            t.finish(written, Case::Publish);
+            let written = rt.block_on(t.cold(1, Mode::Normal));
+            t.finish(
+                written,
+                if len == FRAME {
+                    Case::LateAck
+                } else {
+                    Case::Publish
+                },
+            );
             t.origin.assert_single_copy();
             hot.assert_hit(&t);
             t.origin.deny.store(true, Ordering::Release);

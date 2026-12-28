@@ -49,6 +49,7 @@ enum Case {
     Stall,
     Busy,
     NoPlacement,
+    NoSpace,
     Cancel,
     Revoke,
     Free,
@@ -566,7 +567,10 @@ fn finish_write(
         if case == Case::WriteExpiry {
             assert!(store.get_raw_block_opt(block).unwrap().is_none());
         }
-    } else if matches!(case, Case::Stall | Case::Cancel | Case::CompleteError) {
+    } else if matches!(
+        case,
+        Case::Stall | Case::Cancel | Case::CompleteError | Case::NoSpace
+    ) {
         assert!(result.is_err());
         assert!(store.get_raw_block_opt(block).unwrap().is_none());
     } else {
@@ -770,6 +774,7 @@ fn finish_write(
         log.apply_ops(ops);
     }
     let reserved = scheduled();
+    eprintln!("fill abort {case:?} block={block} reserved={reserved}");
     fs.abort_stage(&a).unwrap();
     drop(a);
     drop(_writer);
@@ -813,6 +818,10 @@ fn finish_write(
         usize::from(!freed)
     );
     assert!(!pending(block));
+    eprintln!(
+        "fill reclaimed block={block} after duplicate Deleted, reserved={}",
+        scheduled()
+    );
     assert!(fs
         .fs_dir
         .read()

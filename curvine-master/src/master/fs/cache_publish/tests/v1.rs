@@ -15,7 +15,7 @@
 //! Single-stream HTTP to disk. The control plane and store are the same
 //! instances used by the stage recovery tests.
 use super::*;
-use curvine_client_core::block::read_through::acquire;
+use curvine_client_core::block::read_through::{acquire, ReadFailure};
 use curvine_rpc::{handler::Frame, message::MessageBuilder};
 use curvine_unified_fs::{
     read_probe::ProbeGate,
@@ -24,6 +24,9 @@ use curvine_unified_fs::{
 };
 use source::Origin;
 
+#[path = "v1/failures.rs"]
+mod failures;
+use failures::Mode;
 #[path = "v1/hot_read.rs"]
 mod hot_read;
 #[path = "v1/source.rs"]
@@ -87,28 +90,40 @@ impl Trial {
         }
     }
 
-    async fn cold(&self, id: u64, stall: bool) -> Written {
-        let worker = self.store.worker_id().unwrap();
-        let len = self.origin.data.len() as i64;
-        let (v, req) = read_request(&self.fs, &self.mount, id, len, worker, "s");
-        let client_source = ReadThroughSource::new(self.mount.clone(), v.generation).unwrap();
-        let worker_source = ReadThroughSource::new(self.mount.clone(), v.generation).unwrap();
+    async fn client(
+        &self,
+        generation: u64,
+    ) -> (
+        curvine_unified_fs::read_through_source::BoundReader,
+        ReadPlan,
+    ) {
+        let client_source = ReadThroughSource::new(self.mount.clone(), generation).unwrap();
         let direct = client_source
-            .open_for(&self.mount, v.generation, TARGET)
+            .open_for(&self.mount, generation, TARGET)
             .await
             .unwrap();
         let object = direct.object(TARGET).unwrap();
-        assert_eq!(object.length(), req.length);
-        assert_eq!(object.etag(), req.version);
         let plan = ReadPlan {
             mount: self.mount.clone(),
-            object: object.clone(),
-            generation: v.generation,
+            object,
+            generation,
             peer_supported: true,
             principal_id: Some("test".into()),
             probes: ProbeGate::new(2),
             acquire_timeout: LIMIT,
         };
+        (direct, plan)
+    }
+
+    async fn cold(&self, id: u64, mode: Mode) -> Written {
+        let worker = self.store.worker_id().unwrap();
+        let len = self.origin.data.len() as i64;
+        let (v, req) = read_request(&self.fs, &self.mount, id, len, worker, "s");
+        let (direct, plan) = self.client(v.generation).await;
+        let object = plan.object.clone();
+        assert_eq!(object.length(), req.length);
+        assert_eq!(object.etag(), req.version);
+        let worker_source = ReadThroughSource::new(self.mount.clone(), v.generation).unwrap();
         let (control, mut master) = pair().await;
         let mut control = Some(control);
         let (client, mut peer) = pair().await;
@@ -129,6 +144,9 @@ impl Trial {
                 expired: Arc::default(),
             },
         };
+        let deadline = job.deadline.clone();
+        let (ready, allocated) = oneshot::channel();
+        let (sent, drained) = oneshot::channel();
         let server = async {
             let msg = master.receive().await.unwrap();
             let request = msg.parse_header::<AcquireReadThroughRequest>().unwrap();
@@ -139,14 +157,21 @@ impl Trial {
                 .send(MessageBuilder::success_with_header(&msg, reply).build())
                 .await
                 .unwrap();
-            serve_one(&mut peer, &budget, LIMIT, LIMIT, |ticket| async {
+            let served = serve_one(&mut peer, &budget, LIMIT, LIMIT, |ticket| async {
                 let obj = v.claim(&mut self.book.lock(), Instant::now(), &ticket)?;
                 let mut auth = Authorized::open(&worker_source, obj, ticket).await?;
                 assert!(submit.send(auth.try_fill(&self.fills).unwrap()).is_ok());
                 Ok(auth)
             })
-            .await
-            .unwrap();
+            .await;
+            if mode == Mode::Disconnect {
+                // TCP EOF can decode as an empty frame. Rejecting that
+                // frame may succeed before the peer's reset is observed.
+                eprintln!("V1 disconnected, server={served:?}");
+            } else {
+                served.unwrap();
+            }
+            let _ = sent.send(());
             ticket
         };
         let foreground = async {
@@ -154,18 +179,74 @@ impl Trial {
                 let grant = acquire(&mut control, req.clone(), object).await?;
                 ReadChannel::new(client, grant, FRAME as u32, LIMIT, (start + LIMIT).into())
             });
-            verify(&mut reader, &self.origin.data).await.unwrap();
-            assert_eq!(reader.proxy_bytes(), len);
+            match mode {
+                Mode::Close | Mode::Disconnect | Mode::Change | Mode::Expire => {
+                    let mut head = vec![0; FRAME];
+                    assert_eq!(reader.read_full(&mut head).await.unwrap(), FRAME);
+                    assert!(head == self.origin.data[..FRAME]);
+                    assert_eq!(reader.proxy_bytes(), FRAME as i64);
+                    match mode {
+                        Mode::Close => reader.complete().await.unwrap(),
+                        Mode::Disconnect => drop(reader),
+                        Mode::Change => {
+                            // OpenDAL prefetches several ranges. Already pinned bytes
+                            // may still be delivered, but the first 412 must be terminal.
+                            self.origin.counts.lock().replaced = true;
+                            let mut pos = FRAME;
+                            while let Ok(n) = reader.read(&mut head).await {
+                                assert!(n > 0 && pos + n < self.origin.data.len());
+                                assert!(head[..n] == self.origin.data[pos..pos + n]);
+                                pos += n;
+                            }
+                            assert_eq!(reader.failure(), Some(ReadFailure::SourceChanged));
+                            assert_eq!(reader.proxy_bytes(), pos as i64);
+                            assert!(reader.read(&mut [0]).await.is_err());
+                        }
+                        Mode::Expire => {
+                            let block = allocated.await.unwrap();
+                            tokio::time::timeout(LIMIT, async {
+                                while self.fills.in_use() != 0 {
+                                    tokio::task::yield_now().await;
+                                }
+                            })
+                            .await
+                            .unwrap();
+                            deadline.expire();
+                            let mut next = req.clone();
+                            next.request_id += 1;
+                            assert!(self.fs.claim_fill(&v, &next).is_err());
+                            assert_eq!(self.fs.sweep_at(None, 1, i64::MAX).unwrap().waiting, 1);
+                            assert!(!self
+                                .store
+                                .get_raw_block_opt(block)
+                                .unwrap()
+                                .unwrap()
+                                .is_final());
+                            verify(&mut reader, &self.origin.data[FRAME..])
+                                .await
+                                .unwrap();
+                            assert_eq!(reader.proxy_bytes(), len);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                _ => {
+                    verify(&mut reader, &self.origin.data).await.unwrap();
+                    assert_eq!(reader.proxy_bytes(), len);
+                }
+            }
             let _ = done.send(());
             eprintln!("V1 foreground={:?}", start.elapsed());
         };
         let writer = async {
             let (opened, mtime, fill) = work.await.unwrap();
-            let mut finished = finished;
-            if stall {
-                (&mut finished).await.unwrap();
+            if matches!(mode, Mode::Stall | Mode::Busy) {
+                finished.await.unwrap();
+                drained.await.unwrap();
+                if mode == Mode::Busy {
+                    self.second_read(id + 1).await;
+                }
             }
-            let (ready, _) = oneshot::channel();
             tokio::task::spawn_blocking(move || job.write(opened, mtime, fill, ready))
                 .await
                 .unwrap()
@@ -196,7 +277,7 @@ impl Trial {
 // Isolate per-process metrics, Worker globals and journal runtimes from
 // other tests (including recovery fixtures that deliberately retain state).
 fn isolated(test: &str, sizes: &[usize], run: impl FnOnce(usize)) {
-    const KEY: &str = "CURVINE_V1_TEST_LENGTH";
+    const KEY: &str = "CURVINE_V1_TEST_CASE";
     if let Ok(s) = std::env::var(KEY) {
         let n = s.parse().unwrap();
         assert!(sizes.contains(&n));
@@ -204,20 +285,20 @@ fn isolated(test: &str, sizes: &[usize], run: impl FnOnce(usize)) {
         return;
     }
     let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
-    for len in sizes {
+    for case in sizes {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-            .env(KEY, len.to_string())
+            .env(KEY, case.to_string())
             .output()
             .unwrap();
         let out = String::from_utf8_lossy(&output.stdout);
         eprintln!(
-            "V1 child len={len}\n{}",
+            "V1 child case={case}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
             output.status.success() && out.contains("test result: ok. 1 passed"),
-            "{name} len={len}: {out}"
+            "{name} case={case}: {out}"
         );
     }
 }
@@ -239,7 +320,7 @@ fn read_through_http_fill() {
             assert_eq!(t.mount.block_size(), block as i64);
             let stall = len == 5 * FRAME;
             let start = Instant::now();
-            let written = rt.block_on(t.cold(1, stall));
+            let written = rt.block_on(t.cold(1, if stall { Mode::Stall } else { Mode::Normal }));
             t.origin.assert_single_copy();
             eprintln!(
                 "V1 cold bytes={len} stall={stall} peak={} result={:?}",
