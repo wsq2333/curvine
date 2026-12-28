@@ -14,6 +14,8 @@
 
 //! One Open and a sequence of pull requests on an exclusive connection.
 //! The caller must discard the connection after any error/cancellation.
+#[cfg(feature = "read-through-poc")]
+use super::cache_writer::{Fill, FillBudget, Producer};
 use super::EndpointBudget;
 use curvine_config::read_through::{EligibleMount, PinnedReader, PinnedSource, ReadObject};
 use curvine_error::{FsError, FsResult};
@@ -34,6 +36,8 @@ pub struct Authorized<R, G> {
     reader: R,
     object: ReadObject,
     _lease: G,
+    #[cfg(feature = "read-through-poc")]
+    fill: Option<Producer>,
 }
 
 impl<R: PinnedReader, G> Authorized<R, G> {
@@ -55,6 +59,22 @@ impl<R: PinnedReader, G> Authorized<R, G> {
         Self::bind(mount, generation, object, reader, lease)
     }
 
+    /// Only the trusted open callback can attach a local writer. Never
+    /// perform a second stat or synthesize a modification time.
+    #[cfg(feature = "read-through-poc")]
+    pub fn try_fill(
+        &mut self,
+        budget: &std::sync::Arc<FillBudget>,
+    ) -> Option<(ReadObject, i64, Fill)> {
+        let mtime = self.reader.status().mtime;
+        if mtime <= 0 || self.fill.is_some() {
+            return None;
+        }
+        let (tx, rx) = budget.try_start(self.object.length())?;
+        self.fill = Some(tx);
+        Some((self.object.clone(), mtime, rx))
+    }
+
     pub fn bind(
         mount: &EligibleMount,
         generation: u64,
@@ -72,6 +92,8 @@ impl<R: PinnedReader, G> Authorized<R, G> {
             reader,
             object,
             _lease: lease,
+            #[cfg(feature = "read-through-poc")]
+            fill: None,
         })
     }
 }
@@ -243,6 +265,8 @@ pub async fn serve_one<R: Reader, G, F: Future<Output = Result<Authorized<R, G>,
                 return reject(io, &req, pos, source_failure(e), limit()).await;
             }
         }
+        #[cfg(feature = "read-through-poc")]
+        let pending = obj.fill.take().and_then(|tx| tx.prepare(pos, &data, eof));
         let frame = reply(
             &req,
             Outcome::RtAccepted,
@@ -251,7 +275,16 @@ pub async fn serve_one<R: Reader, G, F: Future<Output = Result<Authorized<R, G>,
             eof,
             data,
         );
+        #[cfg(not(feature = "read-through-poc"))]
         timeout_at(limit(), io.send(frame)).await??;
+        #[cfg(feature = "read-through-poc")]
+        {
+            obj.fill = deliver(pending, async {
+                timeout_at(limit(), io.send(frame)).await??;
+                Ok(())
+            })
+            .await?;
+        }
         if eof {
             return Ok(());
         }
@@ -282,4 +315,36 @@ fn read_through_frame_rejects_wrong_sequence_and_offset() {
     assert!(parse(&req, 1, 4).is_ok());
     assert!(parse(&req, 2, 4).is_err());
     assert!(parse(&req, 1, 5).is_err());
+}
+
+#[cfg(feature = "read-through-poc")]
+async fn deliver(
+    pending: Option<super::cache_writer::Pending>,
+    send: impl Future<Output = FsResult<()>>,
+) -> FsResult<Option<Producer>> {
+    send.await?;
+    Ok(pending.and_then(|p| p.sent()))
+}
+
+#[cfg(feature = "read-through-poc")]
+#[tokio::test]
+async fn read_through_final_send_failure_never_delivers_eof() {
+    let budget = std::sync::Arc::new(FillBudget::default());
+    for cancel in [true, false] {
+        let (tx, mut rx) = budget.try_start(1).unwrap();
+        let pending = tx.prepare(0, &DataSlice::from_str("a"), true);
+        if cancel {
+            let send = deliver(pending, std::future::pending());
+            assert!(timeout(Duration::from_millis(10), send).await.is_err());
+        } else {
+            assert!(deliver(pending, async { Err(invalid()) }).await.is_err());
+        }
+        assert_eq!(budget.in_use(), 0);
+        assert!(
+            tokio::task::spawn_blocking(move || rx.drain(|_, _| panic!()))
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
 }

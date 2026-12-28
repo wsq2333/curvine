@@ -48,6 +48,7 @@ struct Counts {
     head: AtomicUsize,
     get: AtomicUsize,
     conditioned: AtomicUsize,
+    returned: AtomicUsize,
     offset: AtomicUsize,
     replaced: std::sync::atomic::AtomicBool,
 }
@@ -121,6 +122,7 @@ async fn source(
                     format!("bytes {}-{}/{N}", bounds.start, bounds.end - 1),
                 );
             }
+            counts.returned.fetch_add(bounds.len(), Relaxed);
             counts.offset.store(bounds.start, Relaxed);
             let shift = idx % 251;
             response
@@ -847,4 +849,95 @@ fn read_through_foreground() {
         }
         http.abort();
     });
+}
+
+#[cfg(feature = "read-through-poc")]
+#[tokio::test]
+async fn read_through_fill_reuses_conditional_get_without_waiting_for_disk() {
+    use curvine_worker::read_through::cache_writer::FillBudget;
+    let data = Bytes::from((0..N + 251).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    for (frames, early, changed) in [
+        (1, false, false),
+        (4, false, false),
+        (8, false, false),
+        (4, true, false),
+        (1, false, true),
+    ] {
+        let counts = Arc::new(Counts::default());
+        let (url, http) = source(0, counts.clone(), data.clone()).await;
+        let fs = proxy(&url);
+        let target = if changed { "/cache/9999" } else { "/cache/1" };
+        let direct = fs.open(target).await.unwrap();
+        let obj = plan(mounted(&url), target, N as i64, TAG).object;
+        let (c, mut s) = worker_pair().await;
+        let mut ch = ReadChannel::new(
+            c,
+            fixture_grant(obj.clone()),
+            (N / frames) as u32,
+            TIMEOUT,
+            Instant::now() + TIMEOUT,
+        )
+        .unwrap();
+        let budget = EndpointBudget::new(Arc::new(ReadBudget::new(1, N).unwrap()), 1, N).unwrap();
+        let fills = Arc::new(FillBudget::default());
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let b = fills.clone();
+        let server = tokio::spawn(async move {
+            serve_one(&mut s, &budget, TIMEOUT, TIMEOUT, |_| async move {
+                let mut auth = Authorized::open(&fs, obj.clone(), ()).await?;
+                let (opened, mtime, rx) = auth.try_fill(&b).unwrap();
+                assert!(opened == obj);
+                assert_eq!(mtime, 1735689600000);
+                assert!(auth.try_fill(&b).is_none());
+                assert!(send.send(rx).is_ok());
+                Ok(auth)
+            })
+            .await
+            .unwrap()
+        });
+        let mut got = vec![];
+        if changed {
+            assert!(ch.next_frame().await.is_err());
+        } else {
+            for _ in 0..frames {
+                got.extend_from_slice(ch.next_frame().await.unwrap().as_slice());
+                if early {
+                    ch.close().await.unwrap();
+                    break;
+                }
+            }
+            assert_eq!(got.len(), if early { N / frames } else { N });
+            assert_eq!(got, data[1..1 + got.len()]);
+        }
+        // The writer has not even started draining when the entire RPC ends.
+        tokio::time::timeout(TIMEOUT, server)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rx = recv.await.unwrap();
+        let (ok, copy) = tokio::task::spawn_blocking(move || {
+            let mut copy = vec![];
+            let ok = rx
+                .drain(|_, v| {
+                    copy.extend_from_slice(v);
+                    Ok(())
+                })
+                .is_ok();
+            (ok, copy)
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok, frames <= 4 && !early && !changed);
+        if ok {
+            assert_eq!(copy, got);
+        }
+        assert_eq!(fills.in_use(), 0);
+        assert_eq!(counts.head.load(Relaxed), 2);
+        assert_eq!(counts.get.load(Relaxed), counts.conditioned.load(Relaxed));
+        if !early {
+            assert_eq!(counts.returned.load(Relaxed), got.len());
+        }
+        drop(direct);
+        http.abort();
+    }
 }
