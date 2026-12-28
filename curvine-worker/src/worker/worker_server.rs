@@ -321,6 +321,24 @@ impl Worker {
             .rpc_server
             .take()
             .expect("worker rpc server must be initialized before startup");
+        #[cfg(feature = "read-through-poc")]
+        let poc = rpc_server
+            .service()
+            .conf
+            .read_through_poc
+            .clone()
+            .map(|cfg| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rpc_server.add_shutdown_hook(move || {
+                    let _ = tx.send(());
+                });
+                (
+                    cfg,
+                    rpc_server.service().store.clone(),
+                    rpc_server.service().conf.master.clone(),
+                    rx,
+                )
+            });
         // step 3: Start rpc server
         let mut rpc_status = rpc_server.start();
         rpc_status.wait_running().await?;
@@ -352,6 +370,30 @@ impl Worker {
             })
             .and_then(|result| result)?;
 
+        #[cfg(feature = "read-through-poc")]
+        if let Some((cfg, store, limits, stop)) = poc {
+            let client = &self.block_actor.client;
+            let init = async {
+                let root = curvine_fs_api::Path::new(&cfg.root).ok()?;
+                let info = client.fs_client.get_mount_info(&root).await.ok()??;
+                let mount = cfg.resolve(&info, &limits).ok()?;
+                super::read_through::service::listen(
+                    &cfg,
+                    mount,
+                    store,
+                    client.worker_session_id.clone(),
+                    stop,
+                )
+                .await
+                .ok()
+            };
+            if !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(8), init).await,
+                Ok(Some(()))
+            ) {
+                log::warn!("read-through endpoint unavailable; ordinary worker remains active");
+            }
+        }
         Ok(rpc_status)
     }
 

@@ -1,0 +1,213 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Dedicated data endpoint. The ordinary block handler cannot open a source.
+use super::{
+    cache_writer::FillBudget,
+    coordinator,
+    stream::{serve_one, Authorized},
+    EndpointBudget, ReadBudget,
+};
+use crate::block::BlockStore;
+use curvine_client_core::block::{
+    read_through::ReadFailure,
+    read_through_control::{binding, Peer, IDLE, LIFE},
+};
+use curvine_config::read_through::{EligibleMount, PocConfig, ReadObject};
+use curvine_proto::{ReadThroughOutcome as Why, RtOp, READ_THROUGH_MAX_FRAME};
+use curvine_rpc::{
+    handler::RpcFrame,
+    read_through_auth::{Key, Pair},
+};
+use curvine_unified_fs::read_through_source::ReadThroughSource;
+use std::{io, sync::Arc};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time::{timeout, Instant},
+};
+
+fn refuse(e: ReadFailure) -> Why {
+    match e {
+        ReadFailure::Busy | ReadFailure::Unavailable => Why::RtBusy,
+        ReadFailure::Hit => Why::RtHit,
+        ReadFailure::Stale => Why::RtStale,
+        ReadFailure::SourceChanged => Why::RtSourceChanged,
+        ReadFailure::SourceError => Why::RtSourceError,
+        ReadFailure::Denied => Why::RtDenied,
+        ReadFailure::Invalid => Why::RtInvalid,
+    }
+}
+
+struct Service {
+    mount: EligibleMount,
+    source: ReadThroughSource,
+    generation: u64,
+    store: BlockStore,
+    term: u64,
+    session: String,
+    peer: Peer,
+    key: Key,
+    reads: EndpointBudget,
+    fills: Arc<FillBudget>,
+}
+
+impl Service {
+    async fn handle(&self, sock: TcpStream) -> Option<()> {
+        let ctx = binding(self.peer.worker(), self.term, &self.session);
+        let (sock, _) = timeout(
+            IDLE,
+            Key::accept(sock, std::slice::from_ref(&self.key), &ctx),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let mut frame = RpcFrame::with_client(sock, 64 << 10);
+        let mut job = None;
+        let mut finish = None;
+        let deadline = Instant::now() + LIFE;
+        let _ = serve_one(&mut frame, &self.reads, IDLE, LIFE, |ticket| {
+            let job = &mut job;
+            let finish = &mut finish;
+            async move {
+                let msg = self.peer.request(RtOp::RtClaim, &self.session, &ticket);
+                let req = self
+                    .peer
+                    .call(msg)
+                    .await
+                    .map_err(refuse)?
+                    .request
+                    .ok_or(Why::RtInvalid)?;
+                *finish = Some(self.peer.request(RtOp::RtFinish, &self.session, &ticket));
+                if req.miss.term != self.term
+                    || req.miss.mount_id != self.mount.info().mount_id
+                    || req.miss.fingerprint != self.mount.fingerprint()
+                    || req.miss.block_size != self.mount.block_size()
+                {
+                    return Err(Why::RtStale);
+                }
+                let object = ReadObject::resolve(
+                    &self.mount,
+                    req.miss.generation,
+                    &req.path,
+                    req.length,
+                    &req.version,
+                )
+                .ok_or(Why::RtDenied)?;
+                // A namespace invalidation changes the generation. Only rebind when the
+                // trusted snapshot still matches; never open a URI supplied by the reader.
+                let source = if self.generation == req.miss.generation {
+                    self.source.clone()
+                } else {
+                    ReadThroughSource::new(self.mount.clone(), req.miss.generation)
+                        .map_err(|_| Why::RtDenied)?
+                };
+                let mut auth = Authorized::open(&source, object, ()).await?;
+                if let Some((opened, mtime, fill)) = auth.try_fill(&self.fills) {
+                    let mut prepare = self.peer.request(RtOp::RtPrepare, &self.session, &ticket);
+                    if opened.etag() != req.version || opened.length() != req.length {
+                        return Err(Why::RtSourceChanged);
+                    }
+                    prepare.verified = Some(req);
+                    *job = Some(tokio::spawn(coordinator::write(
+                        self.peer.clone(),
+                        self.store.clone(),
+                        prepare,
+                        mtime,
+                        fill,
+                        deadline,
+                    )));
+                }
+                Ok(auth)
+            }
+        })
+        .await;
+        // Close the foreground transport before joining disk or control work.
+        drop(frame);
+        if let Some(writer) = job {
+            if writer.await.is_err() {
+                return None;
+            }
+        }
+        if let Some(msg) = finish {
+            let _ = self.peer.call(msg).await;
+        }
+        Some(())
+    }
+}
+
+pub async fn listen(
+    cfg: &PocConfig,
+    mount: EligibleMount,
+    store: BlockStore,
+    session: String,
+    mut stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    if session.is_empty()
+        || store.worker_id().ok() != Some(cfg.worker_id)
+        || mount.info().mount_id != cfg.mount_id
+        || mount.info().cv_path != cfg.root
+    {
+        return Err(invalid());
+    }
+    let peer = Peer::new(cfg, Pair::WorkerMaster)?;
+    let key = Key::load(&cfg.key_dir, Pair::ClientWorker)?;
+    let listener = TcpListener::bind(cfg.worker_addr).await?;
+    let scope = peer
+        .call(peer.request(RtOp::RtRegister, &session, ""))
+        .await
+        .map_err(|_| invalid())?
+        .scope
+        .ok_or_else(invalid)?;
+    if scope.mount_id != cfg.mount_id
+        || scope.fingerprint != mount.fingerprint()
+        || scope.block_size != mount.block_size()
+    {
+        return Err(invalid());
+    }
+    let source = ReadThroughSource::new(mount.clone(), scope.generation).map_err(|_| invalid())?;
+    let bytes = 8 * READ_THROUGH_MAX_FRAME as usize;
+    let budget = Arc::new(ReadBudget::new(8, bytes).ok_or_else(invalid)?);
+    let svc = Arc::new(Service {
+        mount,
+        source,
+        generation: scope.generation,
+        store,
+        term: scope.term,
+        session,
+        peer,
+        key,
+        reads: EndpointBudget::new(budget, 8, bytes).ok_or_else(invalid)?,
+        fills: Arc::default(),
+    });
+    tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+            biased;
+            _=&mut stop=>break,
+            _=tasks.join_next(),if !tasks.is_empty()=>{},
+            result=listener.accept(),if tasks.len()<32=>{
+            let Ok((sock,_))=result else{break};
+            let s=svc.clone();
+            tasks.spawn(async move{s.handle(sock).await;});
+            }
+            }
+        }
+        drop(listener);
+        while tasks.join_next().await.is_some() {}
+    });
+    Ok(())
+}

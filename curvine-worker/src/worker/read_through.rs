@@ -134,3 +134,8 @@ fn read_through_endpoints_share_a_worker_limit() {
 #[cfg(feature = "read-through-poc")]
 pub mod cache_writer;
 pub mod stream;
+
+#[cfg(feature = "read-through-poc")]
+mod coordinator;
+#[cfg(feature = "read-through-poc")]
+pub mod service;
