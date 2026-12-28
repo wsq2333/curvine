@@ -3,6 +3,7 @@
 
 """Run on Linux: python3 bootstrap.py /path/to/curvine-server /path/to/rt_probe."""
 import hashlib
+import http.client
 import json
 import os
 import signal
@@ -158,36 +159,85 @@ key_dir = {json.dumps(str(self.box.path(role)))}
         for name in ("worker", "master"):
             self.box.stop(name)
 
-    def published(self, path, length):
-        def complete():
-            result = self.call("stat", path, role="observer")
-            if result == ["absent"]:
-                return None
-            check(result[0] == "complete" and result[3:] == [str(length), str(self.worker)],
-                  f"bad publication {result}")
-            return result
+    def visible_complete(self, path, length, timeout=12):
+        result = self.call("stat", path, role="observer", timeout=timeout)
+        if result == ["absent"]:
+            return None
+        check(result[0] == "complete" and result[3:] == [str(length), str(self.worker)],
+              f"bad visible file {result}")
+        return result
 
-        return wait_for(complete, 45, f"publication timeout for {path}")
+    def wait_visible_complete(self, path, length):
+        return wait_for(lambda: self.visible_complete(path, length), 45,
+                        f"visibility timeout for {path}")
+
+    def unchanged(self, path, length, expected):
+        check(expected is not None and self.visible_complete(path, length) == expected,
+              f"visible file disappeared or changed: {path}")
+
+    def journal(self):
+        conn = http.client.HTTPConnection(HOST, self.ports["web"], timeout=3)
+        try:
+            conn.request("GET", "/metrics")
+            reply = conn.getresponse()
+            check(reply.status == 200, "journal metrics unavailable")
+            names = ("journal_applied", "journal_committed", "journal_flush_count")
+            values = {}
+            for line in reply.read().decode().splitlines():
+                fields = line.split()
+                if fields and fields[0] in names:
+                    check(fields[0] not in values, "ambiguous journal metrics")
+                    values[fields[0]] = int(fields[1])
+            check(len(values) == len(names), "missing journal metrics")
+            return tuple(values[name] for name in names)
+        finally:
+            conn.close()
+
+    def wait_mount_progress(self, before):
+        # A mount RPC can return before the sender proposes its batch. This is
+        # only a drain signal. Check both mount identities again after restart.
+        previous = None
+
+        def caught_up():
+            nonlocal previous
+            current = self.journal()
+            stable = previous == current
+            previous = current
+            applied, committed, flushed = current
+            return stable and applied == committed > before[1] and flushed > before[2]
+
+        wait_for(caught_up, 10, "fixture journal did not advance and settle")
 
     def bootstrap(self, negative=False):
         self.worker = self.start(False)
+        identities = {}
         for root in ("/root", "/control"):
+            before = self.journal()
             self.call("mount", root, self.source.endpoint.removeprefix("http://"))
-        identity = self.call("identity")
+            identities[root] = self.call("identity", root)
+            self.wait_mount_progress(before)
+        identity = identities["/root"]
         self.mount = int(identity[1])
         self.stop()
         if negative:
             self.mount = (int(identity[1]) % 4294967295) + 1
             check(self.start(True) == self.worker, "worker changed")
-            check(self.call("identity") == identity and not self.listen("control")
-                  and not self.listen("data"),
-                  "unknown mount enabled")
-            print("Unknown mount rejected, ordinary RPC online")
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                check(not self.listen("control") and not self.listen("data"),
+                      "unknown mount enabled")
+                check(all(self.box.children[name].poll() is None for name in ("master", "worker")),
+                      "service exited during startup")
+                time.sleep(0.05)
+            for root, original in identities.items():
+                check(self.call("identity", root) == original, "mount missing or changed")
+            print("Unknown mount: no private listener observed in 8 s, ordinary RPC online")
             self.stop()
             self.mount = int(identity[1])
         check(self.start(True) == self.worker, "worker changed")
         wait_for(lambda: self.listen("data"), 8, "worker endpoint")
         check(self.call("identity", enabled=True) == identity, "mount changed")
+        check(self.call("identity", "/control") == identities["/control"], "control mount changed")
         size = 65537
         start = time.monotonic()
         for i in range(9):
@@ -200,9 +250,9 @@ key_dir = {json.dumps(str(self.box.path(role)))}
                    self.expected[path][0])
             if result == ["read", str(size), str(size)]:
                 check(time.monotonic() - start < 8, "registration window exceeded")
-                published = self.published(path, size)
-                print("READY", published, flush=True)
-                return path, size, published
+                visible = self.wait_visible_complete(path, size)
+                print("READY", visible, flush=True)
+                return path, size, visible
             # The ordinary heartbeat may precede the first private registration.
             check(result == ["read", str(size), "0"], "partial proxy")
             print("registration pending, direct canary", i, flush=True)

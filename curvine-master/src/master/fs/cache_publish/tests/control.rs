@@ -251,13 +251,17 @@ fn read_through_control_late_confirmation_is_not_new_publication() {
         c.dispatch(WorkerMaster, &status(&q)).unwrap().publication,
         Some(RtUnknown as i32)
     );
+    // The final path is already visible while the exact rename is still unconfirmed.
+    let visible = fs.file_status("/cache/object").unwrap();
+    assert!(visible.is_complete);
+    assert_eq!(visible.len, 42);
     let ops = fs.fs_dir.read().take_entries();
-    assert_eq!(
-        ops.iter()
-            .filter(|e| matches!(e, JournalEntry::Rename(_)))
-            .count(),
-        1
-    );
+    let mut renames = ops.iter().filter_map(|op| match op {
+        JournalEntry::Rename(entry) => Some(entry),
+        _ => None,
+    });
+    assert_eq!(renames.next().unwrap().dst, "/cache/object");
+    assert!(renames.next().is_none());
     log.apply_ops(ops);
     for request in [status(&q), q] {
         assert_eq!(
@@ -266,7 +270,9 @@ fn read_through_control_late_confirmation_is_not_new_publication() {
         );
     }
     assert!(fs.fs_dir.read().take_entries().is_empty());
-    assert_eq!(fs.file_status("/cache/object").unwrap().len, 42);
+    let confirmed = fs.file_status("/cache/object").unwrap();
+    assert_eq!(confirmed.id, visible.id);
+    assert_eq!(confirmed.len, visible.len);
 }
 
 #[test]

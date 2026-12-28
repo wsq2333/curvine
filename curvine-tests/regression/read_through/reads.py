@@ -78,7 +78,7 @@ class Acceptance(Trial):
         delta = worker_bytes(self.ports["metrics"]) - before
         check(result == ["read", str(size), "0"] and delta >= size, f"false hit {result} {delta}")
         check(not any(e["method"] == "GET" for e in events), "hot read touched source data")
-        check(self.published(path, size) == expected, "changed publication")
+        self.unchanged(path, size, expected)
         self.report(path, phase="hot", worker_bytes=delta, heads=len(events), gets=0)
 
     def boundary(self, size):
@@ -94,21 +94,25 @@ class Acceptance(Trial):
             for _ in range(8):
                 if future.done():
                     break
-                info = self.call("stat", path, role="observer")
-                if info != ["absent"]:
-                    check(eligible and (seen is None or seen == info), "unstable publication")
+                info = self.visible_complete(path, size)
+                if info is not None:
+                    check(eligible and (seen is None or seen == info), "unstable visible file")
                     if seen is None:
                         visible_ms = round((time.monotonic() - launch) * 1000)
                     seen = info
-                check(not seen or seen == info, "publication disappeared")
+                check(not seen or seen == info, "visible file disappeared")
                 time.sleep(0.05)
             result, _ = future.result()
         check(result == ["read", str(size), str(size if eligible else 0)], f"cold read {result}")
         if eligible:
-            info = self.published(path, size)
+            if seen is not None:
+                self.unchanged(path, size, seen)
+                info = seen
+            else:
+                info = self.wait_visible_complete(path, size)
             if visible_ms is None:
                 visible_ms = round((time.monotonic() - launch) * 1000)
-            check(visible_ms <= 45000, "publication exceeded 45 s")
+            check(visible_ms <= 45000, "visibility exceeded 45 s")
             check(not seen or seen == info, "replaced target")
         else:
             self.absent(path)
@@ -117,7 +121,7 @@ class Acceptance(Trial):
         n = single(events, "worker" if eligible else "sdk", self.expected[path][0])
         heads = [e["actor"] for e in events if e["method"] == "HEAD"]
         check(heads == (["sdk", "worker"] if eligible else ["sdk"]), f"HEAD {heads}")
-        self.report(path, phase="cold", heads=heads, gets=n, size=size, publication=info,
+        self.report(path, phase="cold", heads=heads, gets=n, size=size, visible=info,
                     observed_complete_by_ms=visible_ms)
         if eligible:
             self.hot(path, size, info)
@@ -186,7 +190,7 @@ class Acceptance(Trial):
             check(result == ["read", str(size), str(size)], "incomplete proxy")
             single(self.source.events[mark:], "worker", self.expected[path][0])
             if path == first:
-                info = self.published(first, size)
+                info = self.wait_visible_complete(first, size)
         self.hot(first, size, info)
         snapshot = self.call("stat", second)
         self.report(second, after_first_visible=snapshot)
@@ -196,8 +200,8 @@ class Acceptance(Trial):
             result, _ = self.observed(second, size)
             single(self.source.events[mark:], "worker", self.expected[second][0])
             check(result == ["read", str(size), str(size)], "next miss did not proxy")
-        published = self.published(second, size)
-        self.hot(second, size, published)
+        visible = self.wait_visible_complete(second, size)
+        self.hot(second, size, visible)
         check(self.sink.attempts == attempts, "unexpected burst hint")
 
     def race(self, index):
@@ -220,7 +224,7 @@ class Acceptance(Trial):
         check(self.sink.attempts == start, "racing hint")
         check(sorted(results) == [["read", str(size), "0"], ["read", str(size), str(size)]],
               f"expected one proxy and one bypass {results}")
-        published = self.published(path, size)
+        visible = self.wait_visible_complete(path, size)
         events = self.source.events[mark:]
         actors = ("worker", roles[results.index(["read", str(size), "0"])])
         check(all(e["actor"] in actors for e in events if e["method"] == "GET"), "unexpected reader")
@@ -228,8 +232,9 @@ class Acceptance(Trial):
             single([e for e in events if e["actor"] == actor], actor, self.expected[path][0])
         check(sum(e["end"] - e["start"] for e in events if e["method"] == "GET") == size * 2,
               "extra fill traffic")
-        check(self.published(path, size) == published, "two publications")
-        self.report(path, publication=published, proxy_bytes=size, direct_bytes=size)
+        self.unchanged(path, size, visible)
+        self.report(path, visible=visible, stable_samples=True, proxy_bytes=size,
+                    direct_bytes=size, confirmations=None, writer_released=None, recovered=None)
 
     def run(self, index=None):
         with socketserver.TCPServer((HOST, self.ports["transfer"]), Attempt) as sink:

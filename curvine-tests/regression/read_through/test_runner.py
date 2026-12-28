@@ -7,6 +7,7 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
+from bootstrap import Trial
 from origin import Object, Origin, single
 from runner import Sandbox, wait_for
 
@@ -26,6 +27,25 @@ class Isolation(unittest.TestCase):
             child = box.start("client", [sys.executable, "-c", "import time; time.sleep(30)"])
             wait_for(lambda: False, 0.05, "expired")
         self.assertIsNotNone(child.poll())
+
+    def test_mount_progress_requires_flush_and_apply(self):
+        trial = Trial.__new__(Trial)
+        trial.journal = Mock(side_effect=[(1, 1, 0), (1, 1, 0), (1, 2, 1), (1, 2, 1),
+                                          (2, 2, 1), (3, 3, 2), (3, 3, 2)])
+        with patch("runner.time.sleep"):
+            trial.wait_mount_progress((1, 1, 0))
+        self.assertEqual(trial.journal.call_count, 7)
+
+    def test_visibility_is_not_repolled_after_success(self):
+        trial = Trial.__new__(Trial)
+        trial.worker = 5
+        expected = ["complete", "2", "3", "42", "5"]
+        for changed in (["absent"], ["complete", "4", "3", "42", "5"],
+                        ["complete", "2", "6", "42", "5"]):
+            trial.call = Mock(side_effect=[changed, expected])
+            with self.assertRaises(AssertionError):
+                trial.unchanged("/root/a", 42, expected)
+            trial.call.assert_called_once()
 
     def test_exact_object(self):
         obj = Object.make("/bucket/a", 65539)
