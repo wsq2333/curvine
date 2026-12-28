@@ -36,6 +36,9 @@ use tokio::{
     sync::oneshot,
 };
 
+#[path = "v1.rs"]
+mod v1;
+
 const FRAME: usize = READ_THROUGH_MAX_FRAME as usize;
 const LIMIT: Duration = Duration::from_secs(10);
 const MTIME: i64 = 1_735_689_600_000;
@@ -467,19 +470,6 @@ fn run_once(
         let (v, req) = read_request(&fs, &mount, 3, len as i64, worker, "s");
         fs.claim_fill(&v, &req).unwrap()
     });
-    let scheduled = || {
-        fs.worker_manager
-            .read()
-            .get_worker(worker)
-            .unwrap()
-            .scheduled_bytes
-    };
-    let pending = |id| {
-        fs.worker_manager
-            .read()
-            .block_map
-            .deletion_pending(worker, id)
-    };
     let bytes = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -510,7 +500,14 @@ fn run_once(
             let next = fs.claim_fill(&v, &req).unwrap();
             assert!(fs.abort_stage(&next).unwrap());
         }
-        assert_eq!(scheduled(), 0);
+        assert_eq!(
+            fs.worker_manager
+                .read()
+                .get_worker(worker)
+                .unwrap()
+                .scheduled_bytes,
+            0
+        );
         assert_eq!(store.block_count().unwrap(), 0);
         assert!(
             matches!(
@@ -521,6 +518,33 @@ fn run_once(
         );
         return;
     }
+    finish_write(log, fs, mount, store, bytes, case, written.unwrap());
+}
+
+fn finish_write(
+    log: &mut TrialLog,
+    fs: MasterFilesystem,
+    mount: EligibleMount,
+    store: BlockStore,
+    bytes: Bytes,
+    case: Case,
+    written: Written,
+) {
+    let len = bytes.len();
+    let worker = store.worker_id().unwrap();
+    let scheduled = || {
+        fs.worker_manager
+            .read()
+            .get_worker(worker)
+            .unwrap()
+            .scheduled_bytes
+    };
+    let pending = |id| {
+        fs.worker_manager
+            .read()
+            .block_map
+            .deletion_pending(worker, id)
+    };
     let Written {
         deadline,
         attempt: a,
@@ -530,7 +554,7 @@ fn run_once(
         etag,
         result,
         _writer,
-    } = written.unwrap();
+    } = written;
     let path = a.object.target().to_owned();
     assert!(fs.file_status_by_id("/x", Some(inode)).is_err());
     assert_eq!(scheduled(), mount.block_size());

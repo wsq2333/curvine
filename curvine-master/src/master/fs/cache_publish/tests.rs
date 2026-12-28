@@ -33,8 +33,16 @@ fn setup_storage(
     fs: MasterFilesystem,
     storage_type: Option<StorageType>,
 ) -> (MasterFilesystem, EligibleMount) {
+    setup_mount(fs, storage_type, Default::default())
+}
+fn setup_mount(
+    fs: MasterFilesystem,
+    storage_type: Option<StorageType>,
+    properties: std::collections::HashMap<String, String>,
+) -> (MasterFilesystem, EligibleMount) {
     fs.mkdir("/cache", true).unwrap();
     let info = MountInfo {
+        properties,
         mount_id: 9,
         cv_path: "/cache".into(),
         ufs_path: "s3://bucket/root".into(),
@@ -893,6 +901,12 @@ fn logged() -> (TrialLog, MasterFilesystem, EligibleMount) {
     logged_storage(Some(StorageType::Ssd))
 }
 fn logged_storage(storage: Option<StorageType>) -> (TrialLog, MasterFilesystem, EligibleMount) {
+    logged_mount(storage, Default::default())
+}
+fn logged_mount(
+    storage: Option<StorageType>,
+    properties: std::collections::HashMap<String, String>,
+) -> (TrialLog, MasterFilesystem, EligibleMount) {
     Master::init_test_metrics();
     let (conf, dir) = JournalLoader::trial_conf("stage-delete", false);
     let js = JournalSystem::from_conf(&conf).unwrap();
@@ -900,7 +914,7 @@ fn logged_storage(storage: Option<StorageType>) -> (TrialLog, MasterFilesystem, 
     fs.master_monitor.set_role_for_test(RoleState::Leader);
     fs.master_monitor.set_term_for_test(7);
     fs.master_monitor.set_applied_term_for_test(7);
-    let (fs, m) = setup_storage(fs, storage);
+    let (fs, m) = setup_mount(fs, storage, properties);
     {
         let d = fs.fs_dir.read();
         d.journal_writer.log_mount(&d, m.info().clone()).unwrap();
