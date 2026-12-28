@@ -177,6 +177,8 @@ pub enum UnifiedReader {
     Cv(FsReader),
 
     Fallback(FallbackFsReader),
+    #[cfg(feature = "read-through-poc")]
+    ReadThrough(Box<read_through_open::PocReader>),
 
     #[cfg(feature = "opendal")]
     Opendal(OpendalReader),
@@ -195,6 +197,8 @@ impl_reader_for_enum! {
         Cv(FsReader),
 
         Fallback(FallbackFsReader),
+        #[cfg(feature="read-through-poc")]
+        ReadThrough(Box<read_through_open::PocReader>),
 
         #[cfg(feature = "opendal")]
         Opendal(OpendalReader),
@@ -216,6 +220,8 @@ impl UnifiedReader {
         match &mut self {
             Self::Cv(_) => {}
             Self::Fallback(reader) => reader.set_ufs_source(source),
+            #[cfg(feature = "read-through-poc")]
+            Self::ReadThrough(reader) => reader.set_source(source),
             #[cfg(feature = "opendal")]
             Self::Opendal(reader) => reader.read_source = source,
             #[cfg(feature = "oss-hdfs")]
@@ -246,6 +252,8 @@ impl UnifiedReader {
             UnifiedReader::Cv(_) => "curvine",
 
             UnifiedReader::Fallback(_) => "fallback",
+            #[cfg(feature = "read-through-poc")]
+            UnifiedReader::ReadThrough(_) => "read_through",
 
             #[cfg(feature = "opendal")]
             UnifiedReader::Opendal(_) => "ufs",
@@ -549,5 +557,7 @@ mod path_type_tests {
     }
 }
 pub mod read_probe;
+#[cfg(feature = "read-through-poc")]
+mod read_through_open;
 pub mod read_through_reader;
 pub mod read_through_source;

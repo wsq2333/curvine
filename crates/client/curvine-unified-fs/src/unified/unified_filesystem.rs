@@ -61,7 +61,7 @@ enum CacheValidity {
 #[allow(clippy::large_enum_variant)]
 enum CacheLookup {
     Hit(FallbackFsReader),
-    Miss(&'static str),
+    Miss(&'static str, Option<FsError>),
 }
 
 #[derive(Clone)]
@@ -116,6 +116,8 @@ impl Drop for AsyncCachePermit {
 
 #[derive(Clone)]
 pub struct UnifiedFileSystem {
+    #[cfg(feature = "read-through-poc")]
+    poc: Option<Arc<super::read_through_open::PocClient>>,
     cv: CurvineFileSystem,
     mount_cache: Arc<MountCache>,
     enable_unified: bool,
@@ -142,6 +144,14 @@ impl UnifiedFileSystem {
         client_name: Option<String>,
     ) -> FsResult<Self> {
         let conf = conf.into();
+        #[cfg(feature = "read-through-poc")]
+        let poc = super::read_through_open::PocClient::configured(&conf)?;
+        #[cfg(not(feature = "read-through-poc"))]
+        if conf.read_through_poc.is_some() {
+            return Err(FsError::invalid_argument(
+                "read-through feature unavailable",
+            ));
+        }
         let update_interval_ms = conf.client.mount_update_ttl_ms;
         let enable_unified = conf.client.enable_unified_fs;
         let enable_read_ufs = conf.client.enable_rust_read_ufs;
@@ -153,6 +163,8 @@ impl UnifiedFileSystem {
             .then_some(conf.transfer.client_batch_size);
         let cv = CurvineFileSystem::with_rt_and_client_name(conf, rt.clone(), client_name)?;
         let mut fs = UnifiedFileSystem {
+            #[cfg(feature = "read-through-poc")]
+            poc,
             cv,
             mount_cache: Arc::new(MountCache::new(update_interval_ms)),
             enable_unified,
@@ -639,7 +651,7 @@ impl UnifiedFileSystem {
                         "metadata_error"
                     }
                 };
-                return Ok(CacheLookup::Miss(reason));
+                return Ok(CacheLookup::Miss(reason, Some(e)));
             }
         };
 
@@ -653,7 +665,7 @@ impl UnifiedFileSystem {
                     mount.info.is_fs_mode(),
                 )))
             } else if blocks.ufs_exists() {
-                Ok(CacheLookup::Miss("cache_miss"))
+                Ok(CacheLookup::Miss("cache_miss", None))
             } else {
                 err_box!("path {} data lost", cv_path)
             }
@@ -672,7 +684,7 @@ impl UnifiedFileSystem {
                         mount.info.is_fs_mode(),
                     )))
                 }
-                CacheValidity::Invalid(_) => Ok(CacheLookup::Miss("cache_invalid")),
+                CacheValidity::Invalid(_) => Ok(CacheLookup::Miss("cache_invalid", None)),
             }
         }
     }
@@ -1678,6 +1690,14 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
                 Some(v) => v,
             };
 
+            #[cfg(feature = "read-through-poc")]
+            let selected = self
+                .poc
+                .as_ref()
+                .map(|p| p.select(&mount.info, path.path(), &self.cv.conf().master))
+                .transpose()?
+                .flatten();
+
             match self.get_cv_reader(path, &ufs_path, &mount).await? {
                 CacheLookup::Hit(reader) => {
                     debug!(
@@ -1692,11 +1712,18 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
 
                     Ok(UnifiedReader::Fallback(reader))
                 }
-                CacheLookup::Miss(reason) => {
+                CacheLookup::Miss(reason, _error) => {
                     self.metrics
                         .mount_cache_misses
                         .with_label_values(&[mount.mount_id()])
                         .inc();
+
+                    // The dedicated mount owns every miss, even on direct fallback.
+                    #[cfg(feature = "read-through-poc")]
+                    if let Some((client, eligible)) = selected {
+                        read_path = ufs_path.full_path().to_owned();
+                        return Box::pin(client.open(&self.cv, eligible, path, _error)).await;
+                    }
 
                     if mount.info.auto_cache() {
                         // Admission is per addressed cache target, even when multiple

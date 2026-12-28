@@ -17,11 +17,17 @@ use super::read_through::ReadFailure;
 use curvine_config::read_through::PocConfig;
 use curvine_fs_api::RpcCode;
 use curvine_proto::{ReadThroughOutcome, RtControl, RtOp, RtResponse, READ_THROUGH_PROTOCOL};
+pub use curvine_rpc::read_through_auth::Pair;
 use curvine_rpc::{
     handler::{Frame, RpcFrame},
     message::{MessageBuilder, RequestStatus},
-    read_through_auth::{Key, Pair},
+    read_through_auth::Key,
 };
+
+pub fn request_id() -> u64 {
+    rand::random::<u64>().max(1)
+}
+
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::net::TcpStream;
 

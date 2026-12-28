@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Explicit reader construction only. UnifiedFileSystem::open is unchanged.
+//! Lazy worker acquisition with same-version direct continuation.
 //! Requires a pinned, immutable, non-reused object and independent direct access.
 use crate::{
     read_probe::{Probe, ProbeGate, ProbeKey},
@@ -93,6 +93,11 @@ impl<F> ReadThroughReader<F> {
     /// Hit requests a cache lookup. Stale requires a new plan. Neither is a bypass.
     pub fn failure(&self) -> Option<ReadFailure> {
         self.failure
+    }
+
+    #[cfg(feature = "read-through-poc")]
+    pub(super) fn set_source(&mut self, source: curvine_fs_api::UfsReadSource) {
+        self.direct.set_source(source);
     }
 
     pub fn proxy_bytes(&self) -> i64 {

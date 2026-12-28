@@ -14,7 +14,9 @@
 
 //! Ordinary SDK over loopback RPC. Both endpoints see the original stage
 //! namespace and store. No per-client mount or location cache is preloaded.
+use super::transport::{confirm, Listeners};
 use super::*;
+use curvine_config::read_through::PocConfig;
 use curvine_config::ClusterConf;
 use curvine_fs_api::{FileSystem, RpcCode};
 use curvine_model::ProtoUtils;
@@ -25,7 +27,7 @@ use curvine_proto::{
 };
 use curvine_rpc::message::{Message, RequestStatus};
 use curvine_runtime::runtime::RpcRuntime;
-use curvine_unified_fs::UnifiedFileSystem;
+use curvine_unified_fs::{UnifiedFileSystem, UnifiedReader};
 use curvine_worker::{handler::ReadHandler, worker_server::Worker};
 
 #[derive(Default, Debug)]
@@ -243,8 +245,10 @@ impl Hot {
 
     // Each invocation creates a new ordinary SDK context and pool.
     fn ordinary(&self, t: &Trial) -> (Trace, usize, bool, FsResult<()>) {
-        *self.trace.lock() = Trace::default();
-        let before = t.origin.counts.lock().clone();
+        self.configured(t, None, false, |_, _| {}, None)
+    }
+
+    fn config(&self, cfg: Option<PocConfig>, batch: bool) -> ClusterConf {
         let mut conf = ClusterConf::default();
         conf.client.master_addrs = vec![self.master.clone()];
         conf.client.hostname = "127.0.0.1".into();
@@ -255,13 +259,40 @@ impl Hot {
         conf.client.conn_retry_max_duration_ms = 300;
         conf.client.rpc_retry_max_duration_ms = 500;
         conf.client.rpc_timeout_ms = 500;
-        conf.transfer.enable_batch_load = false;
+        conf.read_through_poc = cfg;
+        conf.transfer.enable_batch_load = batch;
+        if batch {
+            conf.transfer.endpoints = vec![self.master.to_string()];
+        }
+        conf
+    }
+
+    fn configured(
+        &self,
+        t: &Trial,
+        cfg: Option<PocConfig>,
+        batch: bool,
+        after_open: impl FnOnce(&UnifiedFileSystem, &UnifiedReader),
+        proxy: Option<usize>,
+    ) -> (Trace, usize, bool, FsResult<()>) {
+        *self.trace.lock() = Trace::default();
+        let before = t.origin.counts.lock().clone();
+        let conf = self.config(cfg, batch);
         let rt = Arc::new(conf.client_rpc_conf().create_runtime());
         let mut client = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
         let mut hint = client.isolated_read_hints();
         let result = rt.block_on(async {
-            let mut reader = client.open(&Path::new(TARGET)?).await?;
-            verify(&mut reader, &t.origin.data).await
+            let mut reader = Box::pin(client.open(&Path::new(TARGET)?)).await?;
+            after_open(&client, &reader);
+            Box::pin(verify(&mut reader, &t.origin.data)).await?;
+            if let Some(n) = proxy {
+                let bytes = match &reader {
+                    UnifiedReader::ReadThrough(r) => r.proxy_bytes(),
+                    _ => 0,
+                };
+                assert_eq!(bytes, n as i64);
+            }
+            Ok(())
         });
         let got_hint = hint();
         drop(client);
@@ -360,6 +391,178 @@ fn read_through_fresh_sdk() {
                 assert!(trace.refused > 0 && trace.reads.is_empty() && gets > 0);
                 result.unwrap();
             }
+            rt.block_on(hot.stop());
+        },
+    );
+}
+
+#[test]
+fn read_through_poc_open() {
+    let b = 16 << 20;
+    isolated(
+        "hot_read::read_through_poc_open",
+        &[0, 1, FRAME, b - 1, b, b + 1],
+        |len| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(3)
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut t = Trial::new(&rt, len);
+            let hot = rt.block_on(Hot::start(&t));
+            let svc = rt.block_on(Listeners::start(&t));
+            let eligible = (1..=b).contains(&len);
+            let (trace, _, hint, result) = hot.configured(
+                &t,
+                Some(svc.cfg.clone()),
+                len % 2 == 0,
+                |_, _| {},
+                Some(if eligible { len } else { 0 }),
+            );
+            result.unwrap();
+            assert!(!hint && trace.reads.is_empty() && trace.unexpected.is_empty());
+            if eligible {
+                confirm(&mut t);
+                t.origin.assert_single_copy();
+                hot.assert_hit(&t);
+                let (trace, gets, hint, result) = hot.configured(
+                    &t,
+                    Some(svc.cfg.clone()),
+                    true,
+                    |_, r| assert!(matches!(r, UnifiedReader::Fallback(_))),
+                    Some(0),
+                );
+                result.unwrap();
+                assert!(!hint && gets == 0 && !trace.reads.is_empty());
+            } else {
+                let counts = t.origin.counts.lock().clone();
+                assert_eq!(counts.heads, 1);
+                assert_eq!(counts.gets, counts.conditional);
+                assert!(!t.fs.exists(TARGET).unwrap());
+            }
+            rt.block_on(hot.stop());
+        },
+    );
+}
+
+#[test]
+fn read_through_poc_bypass() {
+    isolated("hot_read::read_through_poc_bypass", &[FRAME + 17], |len| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .unwrap();
+        let t = Trial::new(&rt, len);
+        let hot = rt.block_on(Hot::start(&t));
+        let svc = rt.block_on(Listeners::start(&t));
+        let mut other = svc.cfg.clone();
+        other.root = "/other".into();
+        other.mount_id += 1;
+        let mut mismatch = svc.cfg.clone();
+        mismatch.mount_id += 1;
+        let mut offline = svc.cfg.clone();
+        let spare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        offline.master_addr = spare.local_addr().unwrap();
+        drop(spare);
+        for batch in [false, true] {
+            for opt in [None, Some(other.clone())] {
+                let (_, gets, hint, result) = hot.configured(&t, opt, batch, |_, _| {}, Some(0));
+                result.unwrap();
+                assert!(gets > 0 && hint);
+            }
+            let (_, gets, hint, result) =
+                hot.configured(&t, Some(mismatch.clone()), batch, |_, _| {}, None);
+            assert!(result.is_err() && !hint && gets == 0);
+            *t.origin.counts.lock() = Default::default();
+            let (_, gets, hint, result) =
+                hot.configured(&t, Some(offline.clone()), batch, |_, _| {}, Some(0));
+            result.unwrap();
+            assert!(!hint && gets > 0);
+            assert_eq!(t.origin.counts.lock().conditional, gets);
+        }
+        *t.origin.counts.lock() = Default::default();
+        let (_, gets, hint, result) = hot.configured(
+            &t,
+            Some(svc.cfg.clone()),
+            true,
+            |_, r| {
+                assert!(matches!(r, UnifiedReader::ReadThrough(_)));
+                t.origin.counts.lock().replaced = true;
+            },
+            None,
+        );
+        assert!(result.is_err() && !hint && gets == 0);
+        assert!(!t.fs.exists(TARGET).unwrap());
+        rt.block_on(hot.stop());
+    });
+}
+
+#[test]
+fn read_through_poc_racing_opens() {
+    isolated(
+        "hot_read::read_through_poc_racing_opens",
+        &[FRAME + 53],
+        |len| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(3)
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut t = Trial::new(&rt, len);
+            let hot = rt.block_on(Hot::start(&t));
+            let svc = rt.block_on(Listeners::start(&t));
+            let conf = hot.config(Some(svc.cfg.clone()), true);
+            let pool = Arc::new(conf.client_rpc_conf().create_runtime());
+            let first = UnifiedFileSystem::with_rt(conf, pool.clone()).unwrap();
+            let second =
+                UnifiedFileSystem::with_rt(hot.config(Some(svc.cfg.clone()), false), pool.clone())
+                    .unwrap();
+            // Keep real legacy routing installed. All opens see the miss before
+            // releasing the first reads. Two share a probe gate, one does not.
+            rt.block_on(async {
+                let path = Path::new(TARGET).unwrap();
+                let mut readers = Vec::new();
+                for client in [&first, &first, &second] {
+                    let reader = Box::pin(client.open(&path)).await.unwrap();
+                    assert!(matches!(&reader, UnifiedReader::ReadThrough(_)));
+                    readers.push(reader);
+                }
+                assert_eq!(t.origin.counts.lock().gets, 0);
+                let [a, b, c] = &mut readers[..] else {
+                    unreachable!()
+                };
+                let gate = tokio::sync::Barrier::new(3);
+                let data = &t.origin.data;
+                async fn read(
+                    gate: &tokio::sync::Barrier,
+                    reader: &mut UnifiedReader,
+                    data: &[u8],
+                ) -> i64 {
+                    gate.wait().await;
+                    Box::pin(verify(reader, data)).await.unwrap();
+                    let UnifiedReader::ReadThrough(r) = reader else {
+                        unreachable!()
+                    };
+                    r.proxy_bytes()
+                }
+                let (x, y, z) = tokio::join!(
+                    read(&gate, a, data),
+                    read(&gate, b, data),
+                    read(&gate, c, data)
+                );
+                assert_eq!(x + y + z, len as i64);
+            });
+            confirm(&mut t);
+            let counts = t.origin.counts.lock().clone();
+            assert_eq!(counts.heads, 4);
+            assert_eq!(counts.gets, counts.conditional);
+            assert_eq!(
+                counts.ranges.iter().map(|r| r.len()).sum::<usize>(),
+                3 * len
+            );
+            assert!(hot.trace.lock().unexpected.is_empty());
+            hot.assert_hit(&t);
             rt.block_on(hot.stop());
         },
     );

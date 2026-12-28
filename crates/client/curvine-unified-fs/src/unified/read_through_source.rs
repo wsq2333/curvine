@@ -123,6 +123,16 @@ impl PinnedSource for ReadThroughSource {
 }
 
 impl BoundReader {
+    #[cfg(feature = "read-through-poc")]
+    pub(super) fn into_reader(self) -> UfsReader {
+        self.reader
+    }
+
+    #[cfg(feature = "read-through-poc")]
+    pub(super) fn set_source(&mut self, source: curvine_fs_api::UfsReadSource) {
+        self.reader.set_ufs_source(source);
+    }
+
     /// Use the first HEAD for the client plan. Do not issue a second stat here.
     pub fn object(&self, target: &str) -> FsResult<ReadObject> {
         let (mount, generation) = self.origin();

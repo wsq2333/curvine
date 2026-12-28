@@ -27,6 +27,7 @@ pub struct ProbeKey {
     fingerprint: String,
     generation: u64,
     target: String,
+    etag: String,
     principal_id: String,
 }
 
@@ -40,6 +41,7 @@ impl ProbeKey {
             fingerprint: object.fingerprint().to_owned(),
             generation: object.generation(),
             target: object.target().to_owned(),
+            etag: object.etag().to_owned(),
             principal_id: principal_id.to_owned(),
         })
     }
@@ -111,6 +113,7 @@ mod tests {
             fingerprint: "mount".into(),
             generation: 1,
             target: "/cache/a".into(),
+            etag: "v1".into(),
             principal_id: "alice".into(),
         }
     }
@@ -134,10 +137,14 @@ mod tests {
 
     #[test]
     fn read_through_inflight_and_busy_are_scoped() {
-        let gate = ProbeGate::new(6);
+        let gate = ProbeGate::new(7);
         let now = Instant::now();
         let old = gate.try_start(key(), now).unwrap();
         let variants = [
+            ProbeKey {
+                etag: "v2".into(),
+                ..key()
+            },
             ProbeKey {
                 mount_id: 2,
                 ..key()
