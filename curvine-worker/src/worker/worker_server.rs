@@ -374,6 +374,17 @@ impl Worker {
             .block_on_start();
     }
 
+    /// Only for single-use, isolated SDK tests with an existing block store.
+    #[cfg(feature = "read-through-test-util")]
+    pub fn init_read_through_test(conf: ClusterConf, store: BlockStore) -> CommonResult<()> {
+        if CLUSTER_CONF.set(conf).is_err()
+            || WORKER_METRICS.set(WorkerMetrics::new(store)?).is_err()
+        {
+            return curvine_core_error::err_box!("worker globals already initialized");
+        }
+        Ok(())
+    }
+
     pub fn get_conf<'a>() -> CommonResult<&'a ClusterConf> {
         CLUSTER_CONF.get().ok_or_else(|| {
             curvine_core_error::CommonError::from("worker cluster config is not initialized")

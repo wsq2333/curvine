@@ -69,6 +69,8 @@ pub struct JournalLoader {
     ignore_reply_error: bool,
     batch_size: u64,
     metrics: &'static MasterMetrics,
+    #[cfg(all(test, feature = "read-through-worker-test"))]
+    trial_tasks: Vec<tokio::task::AbortHandle>,
     has_apply_worker: bool,
     follower_readiness: FollowerReadinessMonitor,
     /// Shared raft-term handle, so the session lease epoch follows election
@@ -177,6 +179,8 @@ impl JournalLoader {
             ignore_reply_error: conf.ignore_reply_error,
             batch_size: conf.scan_batch_size,
             metrics: Master::get_metrics()?,
+            #[cfg(all(test, feature = "read-through-worker-test"))]
+            trial_tasks: Vec::new(),
             has_apply_worker: !testing,
             follower_readiness,
             term,
@@ -184,16 +188,22 @@ impl JournalLoader {
         };
 
         loader.refresh_metrics()?;
+        #[cfg(all(test, feature = "read-through-worker-test"))]
+        let mut loader = loader;
         if !testing {
             let loader1 = loader.clone();
-            rt.spawn(async move {
+            let _apply = rt.spawn(async move {
                 Self::run_apply(loader1, receiver).await;
             });
 
             let ufs_replayer = loader.ufs_loader.clone();
-            rt.spawn(async move {
+            let _replay = rt.spawn(async move {
                 ufs_replayer.run().await;
             });
+            #[cfg(all(test, feature = "read-through-worker-test"))]
+            {
+                loader.trial_tasks = vec![_apply.abort_handle(), _replay.abort_handle()];
+            }
         }
 
         Ok(loader)
@@ -1504,6 +1514,20 @@ impl AppStorage for JournalLoader {
 
 #[cfg(all(test, feature = "read-through-poc"))]
 impl JournalLoader {
+    // Keep RocksDB alive on the test thread until both background tasks
+    // stop. Shutdown alone only signals the polling UFS replayer.
+    #[cfg(feature = "read-through-worker-test")]
+    pub(crate) fn wait_for_trial_tasks(&self) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        let stopped = || self.trial_tasks.iter().all(|t| t.is_finished());
+        while !stopped() && std::time::Instant::now() < end {
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        if !std::thread::panicking() {
+            assert!(stopped(), "trial journal still in use");
+        }
+    }
+
     // Test-only, isolated replay. A queued mutation is not a committed prefix.
     // Refuse a compacted prefix unless the destination has its verified base.
     pub(crate) fn replay_fill_from(

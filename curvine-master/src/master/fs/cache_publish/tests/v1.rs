@@ -24,6 +24,8 @@ use curvine_unified_fs::{
 };
 use source::Origin;
 
+#[path = "v1/hot_read.rs"]
+mod hot_read;
 #[path = "v1/source.rs"]
 mod source;
 const TAG: &str = "\"v1\"";
@@ -191,28 +193,62 @@ impl Trial {
     }
 }
 
+// Isolate per-process metrics, Worker globals and journal runtimes from
+// other tests (including recovery fixtures that deliberately retain state).
+fn isolated(test: &str, sizes: &[usize], run: impl FnOnce(usize)) {
+    const KEY: &str = "CURVINE_V1_TEST_LENGTH";
+    if let Ok(s) = std::env::var(KEY) {
+        let n = s.parse().unwrap();
+        assert!(sizes.contains(&n));
+        run(n);
+        return;
+    }
+    let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+    for len in sizes {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(KEY, len.to_string())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&output.stdout);
+        eprintln!(
+            "V1 child len={len}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && out.contains("test result: ok. 1 passed"),
+            "{name} len={len}: {out}"
+        );
+    }
+}
+
 #[test]
 fn read_through_http_fill() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
     let block = 16 << 20;
-    for len in [1, FRAME, block - 1, block, 5 * FRAME] {
-        let mut t = Trial::new(&rt, len);
-        assert_eq!(t.mount.block_size(), block as i64);
-        let stall = len == 5 * FRAME;
-        let start = Instant::now();
-        let written = rt.block_on(t.cold(1, stall));
-        t.origin.assert_single_copy();
-        eprintln!(
-            "V1 cold bytes={len} stall={stall} peak={} result={:?}",
-            t.fills.peak_bytes(),
-            written.result.as_ref().err()
-        );
-        t.finish(written, if stall { Case::Stall } else { Case::Publish });
-        assert_eq!(t.fs.exists(TARGET).unwrap(), !stall);
-        eprintln!("V1 settled={:?}", start.elapsed());
-    }
+    isolated(
+        "read_through_http_fill",
+        &[1, FRAME, block - 1, block, 5 * FRAME],
+        |len| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+
+            let mut t = Trial::new(&rt, len);
+            assert_eq!(t.mount.block_size(), block as i64);
+            let stall = len == 5 * FRAME;
+            let start = Instant::now();
+            let written = rt.block_on(t.cold(1, stall));
+            t.origin.assert_single_copy();
+            eprintln!(
+                "V1 cold bytes={len} stall={stall} peak={} result={:?}",
+                t.fills.peak_bytes(),
+                written.result.as_ref().err()
+            );
+            t.finish(written, if stall { Case::Stall } else { Case::Publish });
+            assert_eq!(t.fs.exists(TARGET).unwrap(), !stall);
+            eprintln!("V1 settled={:?}", start.elapsed());
+        },
+    );
 }

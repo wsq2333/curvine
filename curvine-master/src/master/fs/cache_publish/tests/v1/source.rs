@@ -31,6 +31,7 @@ pub(super) struct Counts {
 
 pub(super) struct Origin {
     pub data: Bytes,
+    pub deny: Arc<AtomicBool>,
     pub counts: Arc<Mutex<Counts>>,
     endpoint: String,
     task: tokio::task::JoinHandle<()>,
@@ -49,9 +50,12 @@ impl Origin {
         let counts = Arc::new(Mutex::new(Counts::default()));
         let stats = counts.clone();
         let body = data.clone();
+        let deny = Arc::new(AtomicBool::new(false));
+        let reject = deny.clone();
         let app = Router::new().fallback(move |method: Method, headers: HeaderMap, uri: Uri| {
             let counts = stats.clone();
             let data = body.clone();
+            let deny = reject.clone();
             async move {
                 let len = data.len();
                 let mut res = Response::builder()
@@ -61,6 +65,9 @@ impl Origin {
                 let mut stats = counts.lock();
                 if method == Method::GET {
                     stats.gets += 1;
+                    if deny.load(Ordering::Acquire) {
+                        return res.status(403).body(Body::empty()).unwrap();
+                    }
                 }
                 if uri.path() != "/bucket/root/object" {
                     return res.status(404).body(Body::empty()).unwrap();
@@ -112,6 +119,7 @@ impl Origin {
             data,
             counts,
             endpoint,
+            deny,
             task,
         }
     }

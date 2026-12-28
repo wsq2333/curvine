@@ -892,7 +892,11 @@ impl Drop for TrialLog {
         // Drop of JournalSystem alone leaves its background apply loop
         // holding RocksDB handles after the test directory is removed.
         if let Some(js) = self.js.take() {
+            #[cfg(feature = "read-through-worker-test")]
+            let loader = js.journal_loader();
             js.shutdown();
+            #[cfg(feature = "read-through-worker-test")]
+            loader.wait_for_trial_tasks();
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }

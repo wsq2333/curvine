@@ -15,6 +15,8 @@ read-through-worker-test = [
     "dep:curvine-io",
     "dep:curvine-worker",
     "curvine-worker/read-through-poc",
+    "curvine-worker/read-through-test-util",
+    "curvine-unified-fs/test-util",
     "curvine-client-core/test-util",
 ]
 fault-injection = ["curvine-fault/http-server", "curvine-raft/fault-injection"]
