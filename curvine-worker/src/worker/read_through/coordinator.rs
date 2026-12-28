@@ -39,12 +39,37 @@ pub(super) async fn write(
     let start = Instant::now();
     // Reuse the original ticket on a lost reply. A second allocation is forbidden.
     let mut reply = peer.call(prepare.clone()).await;
+    if matches!(
+        reply,
+        Err(ReadFailure::Busy | ReadFailure::Stale | ReadFailure::Denied)
+    ) {
+        // Explicit first refusal: no earlier Prepare could have succeeded.
+        return;
+    }
     if matches!(reply, Err(ReadFailure::Unavailable)) {
         reply = peer.call(prepare.clone()).await;
     }
-    let Ok(ready) = reply else { return };
-    let (Some(block), Some(id), Some(left)) = (ready.block, ready.attempt, ready.remaining_ms)
-    else {
+    let allocation = reply.ok().and_then(|r| {
+        Some((
+            r.block?,
+            r.attempt.filter(|id| !id.is_empty())?,
+            r.remaining_ms?,
+        ))
+    });
+    let Some((block, id, left)) = allocation else {
+        // No disk job was spawned. A lost reply may still have allocated a block.
+        drop(fill);
+        prepare.op = RtOp::RtAbandonPrepare as i32;
+        prepare.verified = None;
+        let result = peer.call(prepare.clone()).await;
+        let result = if matches!(result, Err(ReadFailure::Unavailable)) {
+            peer.call(prepare).await
+        } else {
+            result
+        };
+        if result.is_err() {
+            log::warn!("read-through unstarted fill could not be retired");
+        }
         return;
     };
     prepare.attempt = id;

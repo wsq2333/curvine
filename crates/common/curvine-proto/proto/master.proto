@@ -583,6 +583,8 @@ enum RtOp {
     RT_STATUS = 6;
     RT_ABORT = 7;
     RT_FINISH = 8;
+    // Only the claiming worker can certify it never started the disk job.
+    RT_ABANDON_PREPARE = 9;
 }
 message RtReceipt {
     required int64 block = 1;

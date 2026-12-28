@@ -2299,3 +2299,6 @@ fn read_through_control_claim_prepare_fence_and_abort() {
     c.dispatch(WorkerMaster, &q).unwrap();
     assert!(!fs.exists(&req.path).unwrap());
 }
+
+#[path = "tests/control.rs"]
+mod control;

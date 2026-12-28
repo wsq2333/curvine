@@ -69,7 +69,12 @@ struct Done {
     result: Pub,
 }
 
+#[cfg(test)]
+type ReplyCut = Box<dyn FnMut(&RtControl, &RtResponse) -> bool + Send>;
+
 pub(crate) struct Control {
+    #[cfg(test)]
+    pub(crate) drop_reply: Option<ReplyCut>,
     fs: MasterFilesystem,
     mount: EligibleMount,
     worker: u32,
@@ -85,6 +90,8 @@ impl Control {
             mount,
             worker,
             session: String::new(),
+            #[cfg(test)]
+            drop_reply: None,
             grants: Grants::new(MAX, LIFE).unwrap(),
             active: None,
             done: HashMap::new(),
@@ -174,6 +181,11 @@ impl Control {
         Ok(reply)
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_reads(&mut self) {
+        self.grants.expire(Instant::now() + LIFE);
+    }
+
     fn prepare(&mut self, q: &RtControl) -> Result<RtResponse> {
         let now = Instant::now();
         self.grants.expire(now);
@@ -242,6 +254,45 @@ impl Control {
                 .as_millis() as u64,
         );
         Ok(reply)
+    }
+
+    // Serialized with prepare. A cancellation that wins the race must
+    // fence a late prepare even when no allocation has been observed yet.
+    fn abandon_prepare(&mut self, q: &RtControl) -> Result<RtResponse> {
+        if q.ticket.is_empty()
+            || !q.attempt.is_empty()
+            || q.receipt.is_some()
+            || q.verified.is_some()
+        {
+            return Err(Why::RtInvalid);
+        }
+        if let Some(done) = self.done.get(&q.ticket) {
+            if done.session != q.session
+                || done.receipt.is_some()
+                || done.result != Pub::RtStaleResult
+            {
+                return Err(Why::RtStale);
+            }
+            return Ok(publication(done.result));
+        }
+        if let Some(a) = self.active.as_ref().filter(|a| a.ticket == q.ticket) {
+            // The read grant may already have expired. The attempt still
+            // pins the writer until its original owner certifies no write.
+            if a.attempt.worker() != q.worker
+                || a.attempt.session != q.session
+                || a.receipt.is_some()
+                || !self.fs.abort_stage(&a.attempt).map_err(|_| Why::RtStale)?
+            {
+                return Err(Why::RtStale);
+            }
+            self.retire(Pub::RtStaleResult);
+        } else if !self.grants.entries.get(&q.ticket).is_some_and(|e| {
+            e.claimed && e.grant.worker == q.worker && e.grant.session == q.session
+        }) {
+            return Err(Why::RtStale);
+        }
+        self.grants.finish(&q.ticket);
+        Ok(publication(Pub::RtStaleResult))
     }
 
     fn complete(&mut self, op: RtOp, q: &RtControl) -> Result<RtResponse> {
@@ -322,20 +373,24 @@ impl Control {
                 _ => return Ok(publication(Pub::RtUnknown)),
             }
         };
-        let a = self.active.take().unwrap();
+        self.retire(result);
+        Ok(publication(result))
+    }
+
+    fn retire(&mut self, result: Pub) {
+        let a = self.active.take().expect("validated active attempt");
         self.done.insert(
             a.ticket,
             Done {
                 until: a.until,
                 id: a.attempt.id().to_owned(),
-                session: q.session.clone(),
+                session: a.attempt.session.clone(),
                 inode: a.inode,
                 path: a.attempt.object().target().to_owned(),
                 receipt: a.receipt,
                 result,
             },
         );
-        Ok(publication(result))
     }
 
     pub(crate) fn dispatch(&mut self, role: Pair, q: &RtControl) -> Result<RtResponse> {
@@ -364,6 +419,7 @@ impl Control {
         match op {
             RtClaim => self.claim(&q.ticket),
             RtPrepare => self.prepare(q),
+            RtAbandonPrepare => self.abandon_prepare(q),
             RtCommit | RtStatus | RtAbort => self.complete(op, q),
             RtFinish => {
                 if !self
@@ -419,13 +475,24 @@ async fn handle(socket: TcpStream, keys: Arc<[Key; 2]>, state: Arc<Mutex<Control
         }
         RpcCode::ReadThroughControl => {
             let q = msg.parse_header::<RtControl>().ok()?;
-            let reply = tokio::task::spawn_blocking(move || state.lock().dispatch(role, &q))
-                .await
-                .ok()?
-                .unwrap_or_else(|why| RtResponse {
+            let reply = tokio::task::spawn_blocking(move || {
+                let mut control = state.lock();
+                let reply = control.dispatch(role, &q).unwrap_or_else(|why| RtResponse {
                     outcome: why as i32,
                     ..Default::default()
                 });
+                #[cfg(test)]
+                if control
+                    .drop_reply
+                    .as_mut()
+                    .is_some_and(|cut| cut(&q, &reply))
+                {
+                    return None;
+                }
+                Some(reply)
+            })
+            .await
+            .ok()??;
             MessageBuilder::success_with_header(&msg, reply).build()
         }
         _ => return None,
