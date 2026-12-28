@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from origin import Origin
+from origin import Origin, single
 from runner import HOST, Sandbox, check, wait_for
 
 
@@ -21,6 +21,7 @@ def terminate(*_):
 
 class Trial:
     def __init__(self, box, source, server, probe):
+        self.expected = {}
         self.box, self.source = box, source
         self.server, self.probe = Path(server).resolve(), Path(probe).resolve()
         print("scratch", box.root, flush=True)
@@ -108,10 +109,20 @@ key_dir = {json.dumps(str(self.box.path(role)))}
             path.write_text(conf)
         return path
 
+    def register(self, path, size):
+        obj = self.source.register("/bucket" + path, size)
+        expected = self.box.path("expected-" + obj.tag.strip('"'))
+        expected.write_bytes(obj.data)
+        expected.chmod(0o400)
+        self.expected[path] = obj, expected
+
     def call(self, action, path="/root", arg="", enabled=False, batch=False,
              role="sdk", optional=False, timeout=12):
         conf = self.config("client", enabled, batch)
-        proc = self.box.start(role, [self.probe, conf, action, path, str(arg)], capture=True)
+        args = [self.probe, conf, action, path, str(arg)]
+        if action in ("read", "observe"):
+            args.append(self.expected[path][1])
+        proc = self.box.start(role, args, capture=True)
         try:
             output, _ = proc.communicate(timeout=timeout)
             if optional and proc.returncode:
@@ -181,9 +192,12 @@ key_dir = {json.dumps(str(self.box.path(role)))}
         start = time.monotonic()
         for i in range(9):
             path = f"/root/ready-{i}"
-            self.source.objects["/bucket" + path] = size
+            self.register(path, size)
             check(self.call("stat", path) == ["absent"], "unexpected target")
+            mark = len(self.source.events)
             result = self.call("read", path, size, True)
+            single(self.source.events[mark:], "worker" if result[-1] != "0" else "sdk",
+                   self.expected[path][0])
             if result == ["read", str(size), str(size)]:
                 check(time.monotonic() - start < 8, "registration window exceeded")
                 published = self.published(path, size)

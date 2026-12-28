@@ -13,7 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from bootstrap import Trial, terminate
-from origin import Origin
+from origin import Origin, single
 from runner import HOST, Sandbox, check
 
 B = 16 << 20
@@ -44,18 +44,6 @@ def worker_bytes(port):
         conn.close()
 
 
-def single(events, actor, size):
-    gets = [e for e in events if e["method"] == "GET"]
-    offset = 0
-    for e in sorted(gets, key=lambda item: item["start"]):
-        check(e["actor"] == actor and e["pinned"] and e["code"] in (200, 206),
-              f"unexpected GET {e}")
-        check(e["start"] == offset < e["end"], "gap or duplicate source range")
-        offset = e["end"]
-    check(offset == size, f"source bytes {offset} != {size}")
-    return len(gets)
-
-
 class Acceptance(Trial):
     def report(self, case, **details):
         row = json.dumps(dict(case=case, **details))
@@ -64,7 +52,7 @@ class Acceptance(Trial):
             print(row, file=out)
 
     def fresh(self, path, size):
-        self.source.objects["/bucket" + path] = size
+        self.register(path, size)
         self.absent(path)
 
     def absent(self, path):
@@ -126,7 +114,7 @@ class Acceptance(Trial):
             self.absent(path)
             info = None
         events = self.source.events[mark:]
-        n = single(events, "worker" if eligible else "sdk", size)
+        n = single(events, "worker" if eligible else "sdk", self.expected[path][0])
         heads = [e["actor"] for e in events if e["method"] == "HEAD"]
         check(heads == (["sdk", "worker"] if eligible else ["sdk"]), f"HEAD {heads}")
         self.report(path, phase="cold", heads=heads, gets=n, size=size, publication=info,
@@ -162,7 +150,7 @@ class Acceptance(Trial):
             gets = [e for e in events if e["method"] == "GET"]
             if cause == "unavailable":
                 check(result == ["read", str(size), "0"], "expected direct bypass")
-                single(events, "sdk", size)
+                single(events, "sdk", self.expected[path][0])
             else:
                 check(result == ["rejected"], f"unexpected success {cause}")
                 if cause == "denied-get":
@@ -191,22 +179,22 @@ class Acceptance(Trial):
         first, second = "/root/first", "/root/following"
         self.fresh(first, size)
         self.fresh(second, size)
-        mark = len(self.source.events)
         attempts = self.sink.attempts
         for path in (first, second):
+            mark = len(self.source.events)
             result = self.call("read", path, size, True)
             check(result == ["read", str(size), str(size)], "incomplete proxy")
+            single(self.source.events[mark:], "worker", self.expected[path][0])
             if path == first:
                 info = self.published(first, size)
         self.hot(first, size, info)
-        for path in (first, second):
-            single([e for e in self.source.events[mark:] if e["path"] == "/bucket" + path],
-                   "worker", size)
         snapshot = self.call("stat", second)
         self.report(second, after_first_visible=snapshot)
         if snapshot == ["absent"]:
             # A later miss must be able to fill the skipped file.
+            mark = len(self.source.events)
             result, _ = self.observed(second, size)
+            single(self.source.events[mark:], "worker", self.expected[second][0])
             check(result == ["read", str(size), str(size)], "next miss did not proxy")
         published = self.published(second, size)
         self.hot(second, size, published)
@@ -234,8 +222,10 @@ class Acceptance(Trial):
               f"expected one proxy and one bypass {results}")
         published = self.published(path, size)
         events = self.source.events[mark:]
-        for actor in ("worker", roles[results.index(["read", str(size), "0"])]):
-            single([e for e in events if e["actor"] == actor], actor, size)
+        actors = ("worker", roles[results.index(["read", str(size), "0"])])
+        check(all(e["actor"] in actors for e in events if e["method"] == "GET"), "unexpected reader")
+        for actor in actors:
+            single([e for e in events if e["actor"] == actor], actor, self.expected[path][0])
         check(sum(e["end"] - e["start"] for e in events if e["method"] == "GET") == size * 2,
               "extra fill traffic")
         check(self.published(path, size) == published, "two publications")

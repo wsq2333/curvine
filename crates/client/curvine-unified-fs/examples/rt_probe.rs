@@ -14,7 +14,7 @@ use curvine_runtime::runtime::RpcRuntime;
 use curvine_unified_fs::{UnifiedFileSystem, UnifiedReader};
 use std::sync::Arc;
 
-async fn read(client: &UnifiedFileSystem, path: &Path, size: usize) -> CommonResult<()> {
+async fn read(client: &UnifiedFileSystem, path: &Path, expected: &[u8]) -> CommonResult<()> {
     let mut reader = Box::pin(client.open(path)).await?;
     let mut buf = vec![0; 128 << 10];
     let mut pos = 0;
@@ -24,17 +24,12 @@ async fn read(client: &UnifiedFileSystem, path: &Path, size: usize) -> CommonRes
             break;
         }
         for (idx, byte) in buf[..n].iter().enumerate() {
-            assert_eq!(
-                *byte,
-                ((pos + idx + 1) % 251) as u8,
-                "wrong content at {}",
-                pos + idx
-            );
+            assert_eq!(*byte, expected[pos + idx], "wrong content at {}", pos + idx);
         }
         pos += n;
     }
     reader.complete().await?;
-    assert_eq!(pos, size);
+    assert_eq!(pos, expected.len());
     let proxy = match reader {
         UnifiedReader::ReadThrough(r) => r.proxy_bytes(),
         _ => 0,
@@ -126,8 +121,10 @@ fn main() -> CommonResult<()> {
                 }
             },
             "read" | "observe" => {
+                let expected = std::fs::read(&args[5])?;
+                assert_eq!(expected.len(), args[4].parse::<usize>()?);
                 let start = std::time::Instant::now();
-                let result = Box::pin(read(&client, &path, args[4].parse()?)).await;
+                let result = Box::pin(read(&client, &path, &expected)).await;
                 if action == "observe" {
                     eprintln!(
                         "probe open-through-complete us={} ok={}",

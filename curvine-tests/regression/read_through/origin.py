@@ -2,18 +2,45 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Tiny S3 read-only fixture. Evidence contains no request headers or secrets."""
+import hashlib
 import json
+from dataclasses import dataclass
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from runner import HOST, socket_owner
+from runner import HOST, check, socket_owner
 
 
-def payload(size, version=1):
-    pattern = bytes((i + version) % 251 for i in range(251))
-    return (pattern * (size // len(pattern) + 1))[:size]
+@dataclass(frozen=True)
+class Object:
+    path: str
+    version: int
+    data: bytes
+    tag: str
+
+    @classmethod
+    def make(cls, path, size, version=1):
+        seed = json.dumps([path, size, version]).encode()
+        data = hashlib.shake_256(seed).digest(size)
+        tag = hashlib.sha256(seed + data).hexdigest()
+        return cls(path, version, data, f'"{tag}"')
+
+
+def single(events, actor, obj):
+    size = len(obj.data)
+    gets = [e for e in events if e["method"] == "GET"]
+    offset = 0
+    for e in sorted(gets, key=lambda item: item["start"]):
+        check((e["path"], e["version"], e["tag"]) == (obj.path, obj.version, obj.tag),
+              "wrong object or version")
+        check(e["actor"] == actor and e["pinned"] and e["code"] in (200, 206),
+              f"unexpected GET {e}")
+        check(e["start"] == offset < e["end"], "gap or duplicate source range")
+        offset = e["end"]
+    check(offset == size, f"source bytes {offset} != {size}")
+    return len(gets)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -34,9 +61,8 @@ class Handler(BaseHTTPRequestHandler):
         if head and actor.startswith("racer") and server.barrier:
             server.barrier.wait(timeout=5)
         with server.lock:
-            size = server.objects.get(path, 0)
-            version = server.versions.get(path, 1)
-            tag = f'"v{version}"'
+            obj = server.objects.get(path)
+            size, version, tag = (len(obj.data), obj.version, obj.tag) if obj else (0, 0, '""')
             start, end = 0, size
             status = 200
             condition = self.headers.get("If-Match")
@@ -54,10 +80,10 @@ class Handler(BaseHTTPRequestHandler):
                         end = min(size, int(match[2]) + 1)
                 status = 206 if match and start < end else 416
             if head and path == server.replace_after_head:
-                server.versions[path] = version + 1
+                server.objects[path] = Object.make(path, size, version + 1)
                 server.replace_after_head = None
             event = dict(path=path, method=self.command, actor=actor, code=status,
-                         start=start, end=end, version=version, pinned=condition == tag)
+                         start=start, end=end, version=version, tag=tag, pinned=condition == tag)
             server.events.append(event)
             with server.sandbox.path("origin.jsonl").open("a") as log:
                 print(json.dumps(event), file=log)
@@ -70,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end-1}/{size}")
         self.end_headers()
         if not head and status < 300:
-            self.wfile.write(payload(size, version)[start:end])
+            self.wfile.write(obj.data[start:end])
 
 
 class Origin(ThreadingHTTPServer):
@@ -83,9 +109,13 @@ class Origin(ThreadingHTTPServer):
         self.barrier = None
         self.lock = threading.Lock()
         self.deny = False
-        self.versions = {}
         self.replace_after_head = None
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
+
+    def register(self, key, size):
+        obj = Object.make(key, size)
+        self.objects[key] = obj
+        return obj
 
     def __enter__(self):
         self.thread.start()

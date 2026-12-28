@@ -7,7 +7,7 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
-from origin import Origin, payload
+from origin import Object, Origin, single
 from runner import Sandbox, wait_for
 
 
@@ -27,20 +27,39 @@ class Isolation(unittest.TestCase):
             wait_for(lambda: False, 0.05, "expired")
         self.assertIsNotNone(child.poll())
 
+    def test_exact_object(self):
+        obj = Object.make("/bucket/a", 65539)
+        other = Object.make("/bucket/b", len(obj.data))
+        changed = Object.make(obj.path, len(obj.data), 2)
+        for alt in (other, changed):
+            self.assertNotEqual(obj.data, alt.data)
+            self.assertNotEqual(obj.tag, alt.tag)
+        self.assertNotEqual(obj.data[:251], obj.data[251:502])
+        first = dict(path=obj.path, version=1, tag=obj.tag, actor="worker", method="GET",
+                     start=0, end=100, code=206, pinned=True)
+        last = dict(first, start=100, end=len(obj.data))
+        self.assertEqual(single([last, first], "worker", obj), 2)
+        for wrong in (dict(path=other.path), dict(version=2), dict(tag=changed.tag),
+                      dict(start=99), dict(start=101), dict(actor="sdk"), dict(pinned=False)):
+            with self.subTest(wrong=wrong), self.assertRaises(AssertionError):
+                single([first, dict(last, **wrong)], "worker", obj)
+        with self.assertRaises(AssertionError):
+            single([first, last, first], "worker", obj)
+
     def test_source(self):
         with Sandbox() as box, Origin(box) as source:
             path = "/bucket/root/test"
-            source.objects[path] = 12
+            obj = source.register(path, 12)
             with patch.dict(box.children, {"client": Mock(pid=os.getpid(), poll=Mock(return_value=None))}):
                 conn = http.client.HTTPConnection(*source.server_address, timeout=3)
                 self.addCleanup(conn.close)
 
                 def fetch(method="GET", interval="bytes=2-5"):
-                    conn.request(method, path, headers={"Range": interval, "If-Match": '"v1"'})
+                    conn.request(method, path, headers={"Range": interval, "If-Match": obj.tag})
                     response = conn.getresponse()
                     return response.status, response.read()
 
-                self.assertEqual(fetch(), (206, payload(12)[2:6]))
+                self.assertEqual(fetch(), (206, obj.data[2:6]))
                 self.assertEqual(source.events[-1]["actor"], "client")
                 self.assertEqual(fetch(interval="bytes=12-")[0], 416)
                 source.deny = True
