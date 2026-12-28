@@ -93,6 +93,9 @@ impl Retired {
             Duration::from_secs(30),
             TrialState::Reconciling,
         )?;
+        fs.recovery_reports
+            .set(RwLock::new(()))
+            .map_err(|_| stale())?;
         let epoch = fs
             .fs_dir
             .read()
@@ -113,18 +116,7 @@ impl Retired {
 }
 
 impl Recovery {
-    // A fresh full report and capacity heartbeat from the same session must
-    // precede reopening admission, even when both namespace paths vanished.
-    fn inventory(&mut self, disk: &VfsDataset) -> FsResult<bool> {
-        let fs = &self.fs;
-        let old = &self.old;
-        {
-            let wm = fs.worker_manager.read();
-            let w = wm.get_worker(old.worker).ok_or_else(stale)?;
-            if !w.is_live() || w.worker_session_id != old.session {
-                return Err(stale());
-            }
-        }
+    fn snapshot(disk: &VfsDataset) -> FsResult<Vec<BlockReportInfo>> {
         let mut blocks = Vec::new();
         for b in disk.all_blocks() {
             if b.is_quarantined() || b.is_transitioning() {
@@ -140,6 +132,25 @@ impl Recovery {
                 b.storage_type(),
                 b.len(),
             ));
+        }
+        Ok(blocks)
+    }
+
+    // Called exclusively, before even collecting a report round or changing
+    // a quarantine marker. An invalidated snapshot must have no side effects.
+    fn inventory(&mut self, blocks: Vec<BlockReportInfo>) -> FsResult<bool> {
+        let fs = &self.fs;
+        let old = &self.old;
+        if !fs.is_full_block_reconcile_current(old.worker, 0) {
+            return Err(stale());
+        }
+        Self::check_epoch(fs, &fs.fs_dir.read(), self.epoch, old)?;
+        {
+            let wm = fs.worker_manager.read();
+            let w = wm.get_worker(old.worker).ok_or_else(stale)?;
+            if !w.is_live() || w.worker_session_id != old.session {
+                return Err(stale());
+            }
         }
         self.round = self.round.checked_add(1).ok_or_else(stale)?;
         let cluster = curvine_config::ClusterConf::default().cluster_id;
@@ -239,7 +250,12 @@ impl Recovery {
         // generation. Neither can be mistaken for a successful empty prune.
         let worker = self.old.worker;
         let registry = self.fs.full_block_reconciles.clone();
+        let reports = self.fs.recovery_reports.clone();
+        let reports = reports.get().ok_or_else(stale)?;
         {
+            let Some(_start) = reports.try_write() else {
+                return Ok(Publication::Unknown);
+            };
             let mut jobs = registry.lock();
             if jobs.contains_key(&worker) {
                 return Ok(Publication::Unknown);
@@ -253,7 +269,18 @@ impl Recovery {
                 },
             );
         }
-        let result = self.inventory(disk);
+        // Never hold the report guard over disk enumeration. Reports may
+        // cancel generation zero here, but cannot overtake us during apply.
+        let snapshot = Self::snapshot(disk);
+        self.fs.wait_block_report_gate();
+        let apply = reports.try_write();
+        let result = snapshot.and_then(|blocks| {
+            if apply.is_none() {
+                return Ok(false);
+            }
+            self.inventory(blocks)
+        });
+        // Clean up on every exit, including scan errors and a busy writer.
         let mut jobs = registry.lock();
         if !jobs.get(&worker).is_some_and(|job| job.generation == 0) {
             return Err(stale());

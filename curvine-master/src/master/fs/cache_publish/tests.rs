@@ -1326,6 +1326,186 @@ fn read_through_recovery_needs_this_round_to_prune_successfully() {
     claim(&rec.fs, &m, 1);
 }
 
+fn wait_for_report_pause(gate: &Mutex<Option<mpsc::Receiver<()>>>) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while gate.lock().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "report did not reach the barrier"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn read_through_recovery_cannot_restore_a_deleted_location() {
+    for order in ["delete", "restart", "apply-first"] {
+        let (mut source, fs, mount) = logged();
+        worker(&fs);
+        let a = claim(&fs, &mount, 1);
+        let mut receipt = allocate(&fs, &a);
+        let mut block = fs.allocate_stage_block(&a).unwrap().block;
+        block.len = receipt.contiguous;
+        let mut disk = VfsDataset::from_conf("inventory", &disk_conf(&source.dir)).unwrap();
+        receipt.storage = write_disk(&mut disk, &block);
+        fs.seal_stage(&a, receipt).unwrap();
+        assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Unknown);
+        source.apply(&fs);
+        drop(a);
+        let fresh = fresh_log();
+        let mut rec = fs
+            .retire_fill_trial(1, "s")
+            .unwrap()
+            .recover_fill_trial(fresh.js(), &source.js().journal_loader())
+            .unwrap();
+        worker(&rec.fs);
+        // A stale inventory must not schedule a deletion for this orphan either.
+        let orphan = InodeId::create_block_id(999, 1).unwrap();
+        write_disk(
+            &mut disk,
+            &ExtendedBlock {
+                id: orphan,
+                ..block.clone()
+            },
+        );
+        let unrelated = InodeId::create_block_id(998, 1).unwrap();
+        let x = block.id;
+        let other = fresh.js().fs();
+        let view = rec.fs.clone();
+        let inode = || {
+            raw(&view.fs_dir.read(), "/cache/object")
+                .unwrap()
+                .get_last_inode()
+                .unwrap()
+                .id()
+        };
+        let original = inode();
+        if order == "apply-first" {
+            disk.remove_block(&ExtendedBlock {
+                id: orphan,
+                ..block.clone()
+            })
+            .unwrap();
+            let (release, gate) = mpsc::channel();
+            *other.reconcile_prune_gate.lock() = Some(gate);
+            let report = std::thread::spawn(move || {
+                wait_for_report_pause(&other.reconcile_prune_gate);
+                assert!(other.recovery_reports.get().unwrap().try_read().is_none());
+                release.send(()).unwrap();
+                report_stage(&other, x, false, BlockReportStatus::Deleted);
+            });
+            assert_eq!(
+                rec.reconcile(&disk, i64::MAX).unwrap(),
+                Publication::Published
+            );
+            report.join().unwrap();
+            let d = rec.fs.fs_dir.read();
+            assert!(d.get_block_locations(x).unwrap().is_empty());
+            assert!(d.get_worker_block_ids(1).unwrap().is_empty());
+            continue;
+        }
+        let (release, gate) = mpsc::channel();
+        *other.block_report_apply_gate.lock() = Some(gate);
+        let report = std::thread::spawn(move || {
+            wait_for_report_pause(&other.block_report_apply_gate);
+            if order == "restart" {
+                other.reset_full_block_report(1);
+                other
+                    .worker_manager
+                    .write()
+                    .worker_map
+                    .workers
+                    .get_mut(&1)
+                    .unwrap()
+                    .worker_session_id = "next".into();
+            }
+            report_stage(&other, x, false, BlockReportStatus::Deleted);
+            let d = other.fs_dir.read();
+            assert!(d.get_block_locations(x).unwrap().is_empty());
+            d.add_block_location(unrelated, BlockLocation::with_id(1))
+                .unwrap();
+            other.worker_manager.write().quarantine_block(1, x);
+            let before = balance(&other);
+            drop(d);
+            release.send(()).unwrap();
+            before
+        });
+        let outcome = rec.reconcile(&disk, i64::MAX);
+        let before = report.join().unwrap();
+        assert!(outcome.is_err());
+        assert!(rec.fs.fill_generation().is_err());
+        assert_eq!(rec.fs.full_report_completed_round(1), None);
+        assert!(rec.fs.full_block_reconciles.lock().is_empty());
+        assert_eq!(inode(), original);
+        assert_eq!(balance(&rec.fs), before);
+        let d = rec.fs.fs_dir.read();
+        assert!(d.get_block_locations(x).unwrap().is_empty());
+        assert_eq!(d.get_worker_block_ids(1).unwrap(), vec![unrelated]);
+        let wm = rec.fs.worker_manager.read();
+        assert_eq!(wm.quarantined_workers(x), vec![1]);
+        assert!(!wm.block_map.deletion_pending(1, orphan));
+    }
+}
+
+#[test]
+fn read_through_recovery_yields_to_reports_and_preserves_successor() {
+    let (mut source, fs, _) = logged();
+    worker(&fs);
+    source.apply(&fs);
+    let fresh = fresh_log();
+    let mut rec = fs
+        .retire_fill_trial(1, "s")
+        .unwrap()
+        .recover_fill_trial(fresh.js(), &source.js().journal_loader())
+        .unwrap();
+    worker(&rec.fs);
+    let disk = VfsDataset::from_conf("busy", &disk_conf(&source.dir)).unwrap();
+    let x = InodeId::create_block_id(999, 1).unwrap();
+    // An external report already owns the shared guard at the start of a scan.
+    let other = rec.fs.clone();
+    let (release, gate) = mpsc::channel();
+    *other.block_report_apply_gate.lock() = Some(gate);
+    let report = std::thread::spawn(move || {
+        report_stage(&other, x, false, BlockReportStatus::Deleted);
+    });
+    wait_for_report_pause(&rec.fs.block_report_apply_gate);
+    assert_eq!(
+        rec.reconcile(&disk, i64::MAX).unwrap(),
+        Publication::Unknown
+    );
+    assert!(rec.fs.full_block_reconciles.lock().is_empty());
+    release.send(()).unwrap();
+    report.join().unwrap();
+
+    // Model a queued successor that took over during enumeration.
+    let other = rec.fs.clone();
+    let (release, gate) = mpsc::channel();
+    *other.block_report_apply_gate.lock() = Some(gate);
+    let successor = std::thread::spawn(move || {
+        wait_for_report_pause(&other.block_report_apply_gate);
+        let mut jobs = other.full_block_reconciles.lock();
+        let job = jobs.get_mut(&1).unwrap();
+        assert_eq!(job.generation, 0);
+        job.generation = 1;
+        job.running = true;
+        drop(jobs);
+        release.send(()).unwrap();
+    });
+    assert!(rec.reconcile(&disk, i64::MAX).is_err());
+    successor.join().unwrap();
+    assert_eq!(
+        rec.fs
+            .full_block_reconciles
+            .lock()
+            .remove(&1)
+            .unwrap()
+            .generation,
+        1
+    );
+    assert_eq!(rec.reconcile(&disk, i64::MAX).unwrap(), Publication::Stale);
+    assert!(rec.fs.fill_generation().is_ok());
+}
+
 #[test]
 fn read_through_recovery_resumes_after_another_restart_at_delete_commit() {
     let (mut source, fs, m) = logged();

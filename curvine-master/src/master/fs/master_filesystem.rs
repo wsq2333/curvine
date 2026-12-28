@@ -176,6 +176,9 @@ pub struct MasterFilesystem {
     follower_block_report_lock: Arc<RwLock<()>>,
     follower_read_contact_timeout_ms: u64,
     full_block_reconciles: Arc<Mutex<HashMap<u32, FullBlockReconcileState>>>,
+    // Only the isolated, single-worker replay harness installs this lock.
+    #[cfg(all(test, feature = "read-through-poc"))]
+    recovery_reports: Arc<std::sync::OnceLock<RwLock<()>>>,
     /// Test-only: parks a reconcile between its generation check and its prune/apply.
     #[cfg(test)]
     reconcile_prune_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
@@ -438,6 +441,8 @@ impl MasterFilesystem {
             follower_block_report_lock: Default::default(),
             follower_read_contact_timeout_ms,
             full_block_reconciles: Default::default(),
+            #[cfg(all(test, feature = "read-through-poc"))]
+            recovery_reports: Default::default(),
             #[cfg(test)]
             reconcile_prune_gate: Default::default(),
             #[cfg(test)]
@@ -479,6 +484,8 @@ impl MasterFilesystem {
             follower_block_report_lock: Default::default(),
             follower_read_contact_timeout_ms,
             full_block_reconciles: Default::default(),
+            #[cfg(all(test, feature = "read-through-poc"))]
+            recovery_reports: Default::default(),
             #[cfg(test)]
             reconcile_prune_gate: Default::default(),
             #[cfg(test)]
@@ -3273,6 +3280,12 @@ impl MasterFilesystem {
     }
 
     pub fn reset_full_block_report(&self, worker_id: u32) {
+        #[cfg(all(test, feature = "read-through-poc"))]
+        let _report = self.recovery_reports.get().map(|lock| lock.read());
+        self.reset_full_block_report_inner(worker_id);
+    }
+
+    fn reset_full_block_report_inner(&self, worker_id: u32) {
         self.full_report_tracker.reset(worker_id);
         self.invalidate_full_block_reconcile(worker_id);
     }
@@ -3316,7 +3329,29 @@ impl MasterFilesystem {
         list: BlockReportList,
         replication_handler: Option<MasterReplicationHandler>,
     ) -> FsResult<BlockReportResult> {
+        #[cfg(all(test, feature = "read-through-poc"))]
+        let _report = self.recovery_reports.get().map(|lock| lock.read());
+        #[cfg(all(test, feature = "read-through-poc"))]
+        if _report.is_some() {
+            // Even a lone Deleted supersedes the in-progress disk snapshot.
+            // Do not invalidate ordinary queued or running reconciles.
+            self.worker_manager
+                .read()
+                .check_cluster_id(&list.cluster_id)?;
+            let mut jobs = self.full_block_reconciles.lock();
+            if jobs.get(&list.worker_id).is_some_and(|j| j.generation == 0) {
+                jobs.remove(&list.worker_id);
+            }
+        }
         self.block_report_with(list, replication_handler, Self::submit_full_block_reconcile)
+    }
+
+    #[cfg(test)]
+    fn wait_block_report_gate(&self) {
+        let gate = self.block_report_apply_gate.lock().take();
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+        }
     }
 
     fn block_report_with(
@@ -3484,13 +3519,7 @@ impl MasterFilesystem {
         }
 
         #[cfg(test)]
-        {
-            // Bind first: an `if let` on the guard would hold it while parked.
-            let gate = self.block_report_apply_gate.lock().take();
-            if let Some(gate) = gate {
-                let _ = gate.recv_timeout(Duration::from_secs(5));
-            }
-        }
+        self.wait_block_report_gate();
 
         let mut batch: Vec<(bool, i64, BlockLocation)> = vec![];
         let mut corrupt_blocks = Vec::new();
@@ -3628,7 +3657,8 @@ impl MasterFilesystem {
         // deletion is waiting for its journal entry. Still apply unrelated items.
         #[cfg(feature = "read-through-poc")]
         let full_reported_blocks = if deferred_stage {
-            self.reset_full_block_report(list.worker_id);
+            // The caller already holds any applicable report guard.
+            self.reset_full_block_report_inner(list.worker_id);
             None
         } else {
             full_reported_blocks
