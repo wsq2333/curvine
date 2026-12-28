@@ -18,6 +18,10 @@ use curvine_proto::ReadThroughMiss;
 use curvine_runtime::runtime::RpcRuntime;
 use curvine_storage_local::{Dataset, FileLayout, VfsDataset};
 
+#[cfg(feature = "read-through-worker-test")]
+#[path = "tests/worker_fill.rs"]
+mod worker_fill;
+
 fn setup() -> (MasterFilesystem, EligibleMount) {
     let fs = super::super::tests::test_fs_with_conf("fill", |_| {});
     setup_on(fs)
@@ -69,6 +73,18 @@ fn claim_in_session(
     len: i64,
     session: &str,
 ) -> Attempt {
+    let (v, req) = read_request(fs, mount, id, len, 1, session);
+    fs.claim_fill(&v, &req).unwrap()
+}
+
+fn read_request<'a>(
+    fs: &MasterFilesystem,
+    mount: &'a EligibleMount,
+    id: u64,
+    len: i64,
+    worker: u32,
+    session: &'a str,
+) -> (ReadView<'a>, AcquireReadThroughRequest) {
     let generation = fs.fill_generation().unwrap();
     let term = fs.master_monitor.term();
     let v = ReadView {
@@ -80,7 +96,7 @@ fn claim_in_session(
         version: "\"v1\"",
         length: len,
         cached: false,
-        worker: 1,
+        worker,
         session,
     };
     let req = AcquireReadThroughRequest {
@@ -96,7 +112,7 @@ fn claim_in_session(
             block_size: mount.block_size(),
         },
     };
-    fs.claim_fill(&v, &req).unwrap()
+    (v, req)
 }
 
 #[test]
@@ -218,9 +234,13 @@ fn read_through_sweep_waits_for_exit_and_resumes_after_restart() {
 }
 
 fn worker(fs: &MasterFilesystem) {
+    worker_on(fs, 1)
+}
+
+fn worker_on(fs: &MasterFilesystem, worker_id: u32) {
     let mut w = WorkerInfo::new(
         WorkerAddress {
-            worker_id: 1,
+            worker_id,
             ..Default::default()
         },
         1,
@@ -929,11 +949,22 @@ fn report_stage(
     full: bool,
     status: BlockReportStatus,
 ) -> BlockReportResult {
-    let blocks = vec![BlockReportInfo::new(id, status, StorageType::Ssd, 42)];
+    report_on(fs, 1, id, full, status, 42)
+}
+
+fn report_on(
+    fs: &MasterFilesystem,
+    worker_id: u32,
+    id: i64,
+    full: bool,
+    status: BlockReportStatus,
+    len: i64,
+) -> BlockReportResult {
+    let blocks = vec![BlockReportInfo::new(id, status, StorageType::Ssd, len)];
     fs.block_report(
         BlockReportList {
             cluster_id: curvine_config::ClusterConf::default().cluster_id,
-            worker_id: 1,
+            worker_id,
             full_report: full,
             total_len: 1,
             report_id: if full { 5 } else { 0 },
