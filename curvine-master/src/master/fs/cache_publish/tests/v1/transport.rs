@@ -34,7 +34,7 @@ impl Listeners {
         )
         .await
     }
-    async fn with_control(t: &Trial, control: Control) -> Self {
+    fn config(t: &Trial) -> PocConfig {
         let key_dir = t.log.dir.join("private");
         std::fs::create_dir(&key_dir).unwrap();
         for name in ["client-master", "worker-master", "client-worker"] {
@@ -55,7 +55,10 @@ impl Listeners {
             worker_addr: addr(1),
             key_dir,
         };
-        drop(sockets);
+        cfg
+    }
+    async fn with_control(t: &Trial, control: Control) -> Self {
+        let cfg = Self::config(t);
         let (ms, m) = oneshot::channel();
         let (ws, w) = oneshot::channel();
         service::run(&cfg, control, m).await.unwrap();
@@ -246,6 +249,165 @@ fn read_through_lost_prepare() {
             assert_eq!(t.fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
             proxy(&rt, &t, &services.cfg, 102);
             confirm(&mut t);
+        },
+    );
+}
+
+#[test]
+fn read_through_registration_failed_start_is_clean() {
+    isolated(
+        "transport::read_through_registration_failed_start_is_clean",
+        &[17],
+        |len| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let t = Trial::new(&rt, len);
+            let cfg = Listeners::config(&t);
+            // The common Trial fixture preinstalls a mount. Exercise real startup.
+            t.fs.fs_dir.write().fills = None;
+            rt.block_on(async {
+                let busy = tokio::net::TcpListener::bind(cfg.master_addr)
+                    .await
+                    .unwrap();
+                let (_tx, rx) = oneshot::channel();
+                assert!(service::listen(&cfg, t.fs.clone(), rx).await.is_err());
+                assert!(
+                    t.fs.fs_dir.read().fills.is_none(),
+                    "failed bind left a write guard"
+                );
+                drop(busy);
+                let mut missing = cfg.clone();
+                missing.key_dir.push("missing");
+                let (_tx, rx) = oneshot::channel();
+                assert!(service::listen(&missing, t.fs.clone(), rx).await.is_err());
+                assert!(t.fs.fs_dir.read().fills.is_none());
+                let (_tx, rx) = oneshot::channel();
+                service::listen(&cfg, t.fs.clone(), rx).await.unwrap();
+                assert!(t.fs.fs_dir.read().fills.is_some());
+                let mut info = t.mount.info().clone();
+                info.ufs_path = "s3://other/root".into();
+                let wrong = cfg.resolve(&info, &t.fs.conf).unwrap();
+                let (_ws, w) = oneshot::channel();
+                assert!(curvine_worker::read_through::service::listen(
+                    &cfg,
+                    wrong,
+                    t.store.clone(),
+                    "s".into(),
+                    w
+                )
+                .await
+                .is_err());
+                wait_unbound(cfg.worker_addr).await;
+                assert_eq!(t.origin.counts.lock().heads, 0);
+            });
+        },
+    );
+}
+
+async fn wait_unbound(addr: SocketAddr) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while tokio::net::TcpListener::bind(addr).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("listener not released on stop");
+}
+
+#[test]
+fn read_through_registration_restart() {
+    use curvine_client_core::block::read_through_control::binding;
+    use curvine_proto::RtOp;
+    isolated(
+        "transport::read_through_registration_restart",
+        &[FRAME + 37],
+        |len| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(3)
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut t = Trial::new(&rt, len);
+            let cfg = Listeners::config(&t);
+            let (stop, w) = oneshot::channel();
+            rt.block_on(curvine_worker::read_through::service::listen(
+                &cfg,
+                t.mount.clone(),
+                t.store.clone(),
+                "s".into(),
+                w,
+            ))
+            .unwrap();
+            // The master was offline during worker startup. Bring it up, then
+            // lose registration state first in the same term and next in a new term.
+            let original = t.fs.master_monitor.term();
+            let worker = Peer::new(&cfg, Pair::ClientWorker).unwrap();
+            for (step, term) in [original, original, original + 1].into_iter().enumerate() {
+                if term != original {
+                    t.fs.master_monitor.set_term_for_test(term);
+                    t.fs.master_monitor.set_applied_term_for_test(term);
+                    t.fs.fs_dir.write().fills = None;
+                    t.fs.enable_fill_trial(t.mount.clone(), 1, Duration::from_secs(30))
+                        .unwrap();
+                }
+                let mut ctrl = Control::new(t.fs.clone(), t.mount.clone(), cfg.worker_id);
+                let (registered, mut events) = tokio::sync::mpsc::unbounded_channel();
+                let mut lost = step == 0;
+                ctrl.drop_reply = Some(Box::new(move |q, r| {
+                    if q.op() == RtOp::RtRegister {
+                        if std::mem::take(&mut lost) {
+                            return true;
+                        }
+                        registered.send(r.scope.as_ref().unwrap().term).unwrap();
+                    }
+                    false
+                }));
+                let (ms, m) = oneshot::channel();
+                rt.block_on(async {
+                    service::run(&cfg, ctrl, m).await.unwrap();
+                    tokio::time::timeout(Duration::from_secs(8), async {
+                        assert_eq!(events.recv().await, Some(term));
+                        loop {
+                            if worker
+                                .open(&binding(cfg.worker_id, term, "s"))
+                                .await
+                                .is_ok()
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("worker failed to re-register");
+                    if term != original {
+                        assert!(worker
+                            .open(&binding(cfg.worker_id, original, "s"))
+                            .await
+                            .is_err());
+                    }
+                });
+                if step == 2 {
+                    proxy(&rt, &t, &cfg, 900);
+                    confirm(&mut t);
+                    t.origin.assert_single_copy();
+                    stop.send(()).unwrap();
+                    rt.block_on(async {
+                        wait_unbound(cfg.worker_addr).await;
+                        assert!(
+                            tokio::time::timeout(Duration::from_millis(5100), events.recv())
+                                .await
+                                .is_err()
+                        );
+                    });
+                    break;
+                }
+                ms.send(()).unwrap();
+                rt.block_on(wait_unbound(cfg.master_addr));
+            }
         },
     );
 }

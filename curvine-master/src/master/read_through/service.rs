@@ -117,14 +117,19 @@ impl Control {
         })
     }
 
-    fn online(&self, s: &str) -> bool {
-        !s.is_empty()
-            && self
-                .fs
-                .worker_manager
-                .read()
-                .get_worker(self.worker)
-                .is_some_and(|w| w.is_live() && w.worker_session_id == s)
+    fn check_worker(&self, session: &str) -> Result<()> {
+        if session.is_empty() {
+            return Err(Why::RtDenied);
+        }
+        let wm = self.fs.worker_manager.read();
+        let worker = wm
+            .get_worker(self.worker)
+            .filter(|w| w.is_live())
+            .ok_or(Why::RtBusy)?;
+        if worker.worker_session_id != session {
+            return Err(Why::RtDenied);
+        }
+        Ok(())
     }
 
     fn read_view<'a>(
@@ -159,7 +164,7 @@ impl Control {
     }
 
     pub(crate) fn acquire(&mut self, r: &Request) -> Result<Reply> {
-        if !self.online(&self.session) {
+        if self.check_worker(&self.session).is_err() {
             return Err(Why::RtBusy);
         }
         let m = self.mount.clone();
@@ -440,9 +445,18 @@ impl Control {
             r.scope = Some(self.scope()?);
             return Ok(r);
         }
-        if role != Pair::WorkerMaster || !self.online(&q.session) {
+        if role != Pair::WorkerMaster {
             return Err(Why::RtDenied);
         }
+        // Only registration may retry a missing ordinary heartbeat.
+        // Never accept an old session in place of a live replacement.
+        self.check_worker(&q.session).map_err(|why| {
+            if op == RtRegister {
+                why
+            } else {
+                Why::RtDenied
+            }
+        })?;
         if op == RtRegister {
             let mut r = ok();
             r.scope = Some(self.scope()?);
@@ -544,20 +558,34 @@ pub(crate) async fn listen(
 ) -> io::Result<()> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
     cfg.check().map_err(|_| invalid())?;
+    // No fallible endpoint setup after installing namespace protection.
+    let endpoint = bind(cfg).await?;
     let mount = fs.start_poc(cfg, LIFE).map_err(|_| invalid())?;
-    run(cfg, Control::new(fs, mount, cfg.worker_id), stop).await
+    serve(endpoint, Control::new(fs, mount, cfg.worker_id), stop);
+    Ok(())
 }
 
-pub(crate) async fn run(
-    cfg: &PocConfig,
-    state: Control,
-    mut stop: oneshot::Receiver<()>,
-) -> io::Result<()> {
-    let listener = TcpListener::bind(cfg.master_addr).await?;
+type Endpoint = (TcpListener, Arc<[Key; 2]>);
+
+async fn bind(cfg: &PocConfig) -> io::Result<Endpoint> {
     let keys = Arc::new([
         Key::load(&cfg.key_dir, Pair::ClientMaster)?,
         Key::load(&cfg.key_dir, Pair::WorkerMaster)?,
     ]);
+    Ok((TcpListener::bind(cfg.master_addr).await?, keys))
+}
+
+#[cfg(all(test, feature = "read-through-worker-test"))]
+pub(crate) async fn run(
+    cfg: &PocConfig,
+    state: Control,
+    stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    serve(bind(cfg).await?, state, stop);
+    Ok(())
+}
+
+fn serve((listener, keys): Endpoint, state: Control, mut stop: oneshot::Receiver<()>) {
     let fs = state.fs.clone();
     let state = Arc::new(Mutex::new(state));
     tokio::spawn(async move {
@@ -584,5 +612,4 @@ pub(crate) async fn run(
             }
         }
     });
-    Ok(())
 }

@@ -35,7 +35,7 @@ use std::{io, sync::Arc};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
-    time::{timeout, Instant},
+    time::{sleep, timeout, Duration, Instant},
 };
 
 fn refuse(e: ReadFailure) -> Why {
@@ -50,12 +50,18 @@ fn refuse(e: ReadFailure) -> Why {
     }
 }
 
-struct Service {
-    mount: EligibleMount,
+// One immutable view per accepted socket. A refresh never changes the
+// binding of a connection already in its handshake or serving a read.
+#[derive(Clone)]
+struct Registration {
     source: ReadThroughSource,
     generation: u64,
-    store: BlockStore,
     term: u64,
+}
+
+struct Service {
+    mount: EligibleMount,
+    store: BlockStore,
     session: String,
     peer: Peer,
     key: Key,
@@ -64,8 +70,37 @@ struct Service {
 }
 
 impl Service {
-    async fn handle(&self, sock: TcpStream) -> Option<()> {
-        let ctx = binding(self.peer.worker(), self.term, &self.session);
+    async fn register(&self, previous: Option<&Registration>) -> io::Result<Option<Registration>> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let req = self.peer.request(RtOp::RtRegister, &self.session, "");
+        let scope = match self.peer.call(req).await {
+            Ok(reply) => reply.scope.ok_or_else(invalid)?,
+            Err(ReadFailure::Busy | ReadFailure::Unavailable | ReadFailure::Stale) => {
+                return Ok(None)
+            }
+            Err(_) => return Err(invalid()),
+        };
+        if scope.term == 0
+            || scope.mount_id != self.mount.info().mount_id
+            || scope.fingerprint != self.mount.fingerprint()
+            || scope.block_size != self.mount.block_size()
+        {
+            return Err(invalid());
+        }
+        let source = match previous {
+            Some(old) if old.generation == scope.generation => old.source.clone(),
+            _ => ReadThroughSource::new(self.mount.clone(), scope.generation)
+                .map_err(|_| invalid())?,
+        };
+        Ok(Some(Registration {
+            term: scope.term,
+            generation: scope.generation,
+            source,
+        }))
+    }
+
+    async fn handle(&self, sock: TcpStream, view: Registration) -> Option<()> {
+        let ctx = binding(self.peer.worker(), view.term, &self.session);
         let (sock, _) = timeout(
             IDLE,
             Key::accept(sock, std::slice::from_ref(&self.key), &ctx),
@@ -90,7 +125,7 @@ impl Service {
                     .request
                     .ok_or(Why::RtInvalid)?;
                 *finish = Some(self.peer.request(RtOp::RtFinish, &self.session, &ticket));
-                if req.miss.term != self.term
+                if req.miss.term != view.term
                     || req.miss.mount_id != self.mount.info().mount_id
                     || req.miss.fingerprint != self.mount.fingerprint()
                     || req.miss.block_size != self.mount.block_size()
@@ -107,8 +142,8 @@ impl Service {
                 .ok_or(Why::RtDenied)?;
                 // A namespace invalidation changes the generation. Only rebind when the
                 // trusted snapshot still matches; never open a URI supplied by the reader.
-                let source = if self.generation == req.miss.generation {
-                    self.source.clone()
+                let source = if view.generation == req.miss.generation {
+                    view.source
                 } else {
                     ReadThroughSource::new(self.mount.clone(), req.miss.generation)
                         .map_err(|_| Why::RtDenied)?
@@ -165,45 +200,64 @@ pub async fn listen(
     let peer = Peer::new(cfg, Pair::WorkerMaster)?;
     let key = Key::load(&cfg.key_dir, Pair::ClientWorker)?;
     let listener = TcpListener::bind(cfg.worker_addr).await?;
-    let scope = peer
-        .call(peer.request(RtOp::RtRegister, &session, ""))
-        .await
-        .map_err(|_| invalid())?
-        .scope
-        .ok_or_else(invalid)?;
-    if scope.mount_id != cfg.mount_id
-        || scope.fingerprint != mount.fingerprint()
-        || scope.block_size != mount.block_size()
-    {
-        return Err(invalid());
-    }
-    let source = ReadThroughSource::new(mount.clone(), scope.generation).map_err(|_| invalid())?;
     let bytes = 8 * READ_THROUGH_MAX_FRAME as usize;
     let budget = Arc::new(ReadBudget::new(8, bytes).ok_or_else(invalid)?);
     let svc = Arc::new(Service {
         mount,
-        source,
-        generation: scope.generation,
         store,
-        term: scope.term,
         session,
         peer,
         key,
         reads: EndpointBudget::new(budget, 8, bytes).ok_or_else(invalid)?,
         fills: Arc::default(),
     });
+    let mut view = svc.register(None).await?;
+    if view.is_none() {
+        log::warn!("read-through waiting for master registration");
+    }
     tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-            biased;
-            _=&mut stop=>break,
-            _=tasks.join_next(),if !tasks.is_empty()=>{},
-            result=listener.accept(),if tasks.len()<32=>{
-            let Ok((sock,_))=result else{break};
-            let s=svc.clone();
-            tasks.spawn(async move{s.handle(sock).await;});
-            }
+        let mut retry = 1;
+        // Reuse this listener, read budget and sole writer across registrations.
+        // Keep one refresh future across accepts so traffic cannot starve it.
+        'serve: loop {
+            let delay = if view.is_some() { 5 } else { retry };
+            let previous = view.clone();
+            let refresh = async {
+                sleep(Duration::from_secs(delay)).await;
+                svc.register(previous.as_ref()).await
+            };
+            tokio::pin!(refresh);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => break 'serve,
+                    next = &mut refresh => {
+                        match next {
+                            Ok(Some(new)) => {
+                                view = Some(new);
+                                retry = 1;
+                            }
+                            Ok(None) => {
+                                if view.take().is_none() {
+                                    retry = (retry * 2).min(5);
+                                }
+                            }
+                            Err(_) => {
+                                log::warn!("read-through registration rejected, stopping private endpoint");
+                                break 'serve;
+                            }
+                        }
+                        break;
+                    }
+                    _ = tasks.join_next(), if !tasks.is_empty() => {},
+                    result = listener.accept(), if view.is_some() && tasks.len() < 32 => {
+                        let Ok((sock, _)) = result else { break 'serve };
+                        let Some(snapshot) = view.clone() else { continue };
+                        let s = svc.clone();
+                        tasks.spawn(async move { s.handle(sock, snapshot).await; });
+                    }
+                }
             }
         }
         drop(listener);

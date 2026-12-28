@@ -268,3 +268,24 @@ fn read_through_control_late_confirmation_is_not_new_publication() {
     assert!(fs.fs_dir.read().take_entries().is_empty());
     assert_eq!(fs.file_status("/cache/object").unwrap().len, 42);
 }
+
+#[test]
+fn read_through_registration_never_transfers_writer() {
+    let (fs, m) = setup();
+    let mut c = registered(&fs, &m);
+    let p = claimed(&mut c, &fs, &m, 1, "/cache/object");
+    let first = c.dispatch(WorkerMaster, &p).unwrap();
+    let mut wrong = message();
+    wrong.session = "old".into();
+    assert!(c.dispatch(WorkerMaster, &wrong).is_err());
+    for _ in 0..3 {
+        c.dispatch(WorkerMaster, &message()).unwrap();
+    }
+    let other = claimed(&mut c, &fs, &m, 2, "/cache/next");
+    assert_eq!(c.dispatch(WorkerMaster, &other), Err(Why::RtBusy));
+    assert_eq!(c.dispatch(WorkerMaster, &p).unwrap().block, first.block);
+    c.dispatch(WorkerMaster, &abandon(&p)).unwrap();
+    let mut restarted = Control::new(fs.clone(), m.clone(), 1);
+    restarted.dispatch(WorkerMaster, &message()).unwrap();
+    assert!(restarted.dispatch(WorkerMaster, &other).is_err());
+}
