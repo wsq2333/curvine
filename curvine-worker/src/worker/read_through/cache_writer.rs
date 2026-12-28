@@ -185,6 +185,32 @@ mod tests {
     }
 
     #[test]
+    fn writer_is_held_after_drain_until_fill_drops() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let budget = Arc::new(FillBudget::default());
+        let (tx, mut fill) = budget.try_start(1).unwrap();
+        assert!(tx.prepare(0, &data(1), true).unwrap().sent().is_none());
+        let (drained, ready) = channel();
+        let (release, wait) = channel();
+        let limit = Duration::from_secs(5);
+        let writer = std::thread::spawn(move || {
+            fill.drain(|_, _| Ok(())).unwrap();
+            drained.send(()).unwrap();
+            wait.recv_timeout(limit).unwrap();
+            drop(fill);
+        });
+        ready.recv_timeout(limit).unwrap();
+        assert_eq!(budget.in_use(), 0);
+        assert!(budget.try_start(1).is_none());
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        assert!(budget.try_start(1).is_some());
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    #[test]
     fn terminal_uses_last_slot_and_close_is_not_eof() {
         let b = Arc::new(FillBudget::default());
         for n in [1, SLOTS] {

@@ -176,31 +176,69 @@ class Acceptance(Trial):
                 self.absent(path)
                 self.report(path, batch=batch, enabled=enabled, attempts=count)
 
-    def back_to_back(self):
-        # In a burst the second proxy can deliver all bytes without a writer.
-        # Record coverage separately. Never treat an abandoned fill as a hit.
+    def first_window(self, path, size, started):
+        deadline = started + 45
+        first = None
+        while True:
+            left = deadline - time.monotonic()
+            if left < 0.25:
+                check(first is not None, "no time for first stat")
+                if left > 0:
+                    time.sleep(left)
+                return None, "not_seen", first, None
+            visible = self.visible_complete(path, size, timeout=min(12, left))
+            sampled = time.monotonic()
+            check(sampled <= deadline, "stat exceeded observation deadline")
+            if visible:
+                return (visible, "immediate" if first is None else "delayed",
+                        sampled if first is None else first, sampled)
+            if first is None:
+                first = sampled
+            time.sleep(min(0.25, deadline - sampled))
+
+    def back_to_back(self, gap_ms=0):
         size = 65539
         first, second = "/root/first", "/root/following"
         self.fresh(first, size)
         self.fresh(second, size)
         attempts = self.sink.attempts
-        for path in (first, second):
-            mark = len(self.source.events)
-            result = self.call("read", path, size, True)
-            check(result == ["read", str(size), str(size)], "incomplete proxy")
-            single(self.source.events[mark:], "worker", self.expected[path][0])
-            if path == first:
-                info = self.wait_visible_complete(first, size)
+        mark = len(self.source.events)
+        proxy = ["read", str(size), str(size)]
+        check(self.call("read", first, size, True) == proxy, "incomplete first proxy")
+        single(self.source.events[mark:], "worker", self.expected[first][0])
+        info = self.wait_visible_complete(first, size)
+        ready = time.monotonic()
+        mark = len(self.source.events)
+        if gap_ms:
+            time.sleep(gap_ms / 1000)
+        started = time.monotonic()
+        result = self.call("read", second, size, True)
+        returned = time.monotonic()
+        check(result == proxy, "incomplete second proxy")
+        # Sample before any hot read, hint observation window or retry.
+        visible, outcome, sampled, seen = self.first_window(second, size, started)
+        single(self.source.events[mark:], "worker", self.expected[second][0])
+        self.report(second, phase="first_window", gap_ms=gap_ms, outcome=outcome,
+                    launch_ms=(started - ready) * 1000, return_ms=(returned - ready) * 1000,
+                    first_stat_ms=(sampled - ready) * 1000, visible=visible,
+                    visible_by_ms=None if seen is None else (seen - ready) * 1000)
+
         self.hot(first, size, info)
-        snapshot = self.call("stat", second)
-        self.report(second, after_first_visible=snapshot)
-        if snapshot == ["absent"]:
-            # A later miss must be able to fill the skipped file.
-            mark = len(self.source.events)
-            result, _ = self.observed(second, size)
-            single(self.source.events[mark:], "worker", self.expected[second][0])
-            check(result == ["read", str(size), str(size)], "next miss did not proxy")
-        visible = self.wait_visible_complete(second, size)
+        if visible is None:
+            visible = self.visible_complete(second, size)
+            recovery = "late"
+            if visible is None:
+                mark = len(self.source.events)
+                result, _ = self.observed(second, size)
+                events = self.source.events[mark:]
+                if result == proxy:
+                    single(events, "worker", self.expected[second][0])
+                    recovery = "refilled"
+                else:
+                    check(result == ["read", str(size), "0"] and
+                          not any(e["method"] == "GET" for e in events), "unexpected bypass")
+                visible = self.wait_visible_complete(second, size)
+            self.report(second, phase="recovery", outcome=recovery, visible=visible)
         self.hot(second, size, visible)
         check(self.sink.attempts == attempts, "unexpected burst hint")
 
@@ -236,7 +274,7 @@ class Acceptance(Trial):
         self.report(path, visible=visible, stable_samples=True, proxy_bytes=size,
                     direct_bytes=size, confirmations=None, writer_released=None, recovered=None)
 
-    def run(self, index=None):
+    def run(self, index=None, gap_ms=None):
         with socketserver.TCPServer((HOST, self.ports["transfer"]), Attempt) as sink:
             self.sink = sink
             sink.attempts = 0
@@ -248,6 +286,9 @@ class Acceptance(Trial):
                 # before testing an otherwise idle writer. Test bursts separately.
                 self.hot(*self.bootstrap())
                 check(not sink.attempts, "unexpected startup Transfer RPC")
+                if gap_ms is not None:
+                    self.back_to_back(gap_ms)
+                    return
                 if index is not None:
                     self.race(index)
                     return
@@ -263,6 +304,13 @@ class Acceptance(Trial):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, terminate)
+    # Run a single pair in its own process tree for an external cadence sweep.
+    if len(sys.argv) == 5 and sys.argv[3] == "--burst-ms":
+        gap = int(sys.argv[4])
+        check(gap in (0, 25, 50, 100, 250), "unsupported gap")
+        with Sandbox() as scratch, Origin(scratch) as origin:
+            Acceptance(scratch, origin, *sys.argv[1:3]).run(gap_ms=gap)
+        sys.exit(0)
     for case in (None, *range(5)):
         with Sandbox() as scratch, Origin(scratch) as origin:
             Acceptance(scratch, origin, *sys.argv[1:]).run(case)

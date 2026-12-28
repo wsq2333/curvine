@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from bootstrap import Trial
 from origin import Object, Origin, single
+from reads import Acceptance
 from runner import Sandbox, wait_for
 
 
@@ -27,6 +28,44 @@ class Isolation(unittest.TestCase):
             child = box.start("client", [sys.executable, "-c", "import time; time.sleep(30)"])
             wait_for(lambda: False, 0.05, "expired")
         self.assertIsNotNone(child.poll())
+
+    def test_first_window(self):
+        trial = Acceptance.__new__(Acceptance)
+        visible = ["complete", "2", "3", "42", "5"]
+        for samples, expected in (([visible], "immediate"), ([None, visible], "delayed"),
+                                  ([None] * 180, "not_seen")):
+            clock = Mock()
+            clock.monotonic.return_value = 0
+
+            def advance(delay):
+                clock.monotonic.return_value += delay
+
+            clock.sleep.side_effect = advance
+            trial.visible_complete = Mock(side_effect=samples)
+            with patch("reads.time", clock):
+                result, outcome, first, seen = trial.first_window("/b", 42, 0)
+            self.assertEqual((outcome, first), (expected, 0))
+            self.assertEqual(result, samples[-1])
+            self.assertEqual(seen, None if not result else (len(samples) - 1) * 0.25)
+            self.assertLessEqual(clock.monotonic(), 45)
+
+    def test_burst_samples_before_hot_and_freezes_result(self):
+        trial = Mock()
+        trial.sink.attempts = 0
+        trial.source.events = []
+        trial.expected = {key: (None, None) for key in ("/root/first", "/root/following")}
+        trial.call.return_value = ["read", "65539", "65539"]
+        trial.first_window.return_value = None, "not_seen", 1, None
+        trial.visible_complete.return_value = None
+        trial.observed.return_value = trial.call.return_value, 0
+        with patch("reads.single") as verify:
+            Acceptance.back_to_back(trial)
+        self.assertEqual(verify.call_count, 3)
+        calls = [c[0] for c in trial.method_calls]
+        self.assertLess(calls.index("first_window"), calls.index("hot"))
+        self.assertLess(calls.index("report"), calls.index("observed"))
+        self.assertEqual([c.kwargs["outcome"] for c in trial.report.call_args_list],
+                         ["not_seen", "refilled"])
 
     def test_mount_progress_requires_flush_and_apply(self):
         trial = Trial.__new__(Trial)
