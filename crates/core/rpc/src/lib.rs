@@ -28,3 +28,6 @@ pub use server::ServerConf;
 
 mod io_utils;
 pub use self::io_utils::IOUtils;
+
+#[cfg(feature = "read-through-poc")]
+pub mod read_through_auth;

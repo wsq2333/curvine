@@ -570,3 +570,52 @@ message AcquireReadThroughResponse {
     required ReadThroughOutcome outcome = 1;
     optional ReadThroughGrant grant = 2;
 }
+
+
+// Dedicated PoC listener only. Neither a client-supplied source URI nor a
+// caller-supplied block location is accepted.
+enum RtOp {
+    RT_SNAPSHOT = 1;
+    RT_REGISTER = 2;
+    RT_CLAIM = 3;
+    RT_PREPARE = 4;
+    RT_COMMIT = 5;
+    RT_STATUS = 6;
+    RT_ABORT = 7;
+    RT_FINISH = 8;
+}
+message RtReceipt {
+    required int64 block = 1;
+    required StorageTypeProto storage = 2;
+    required int64 offset = 3;
+    required int64 contiguous = 4;
+    required bool eof = 5;
+    required bool closed = 6;
+    required string etag = 7;
+    required int64 mtime = 8;
+}
+message RtControl {
+    required RtOp op = 1;
+    required uint32 protocol = 2;
+    required uint32 worker = 3;
+    required string session = 4;
+    required string ticket = 5;
+    required string attempt = 6;
+    optional RtReceipt receipt = 7;
+    optional AcquireReadThroughRequest verified = 8;
+}
+enum RtPublication {
+    RT_PUBLISHED = 1;
+    RT_STALE_RESULT = 2;
+    RT_CONFLICT = 3;
+    RT_UNKNOWN = 4;
+}
+message RtResponse {
+    required ReadThroughOutcome outcome = 1;
+    optional ReadThroughMiss scope = 2;
+    optional AcquireReadThroughRequest request = 3;
+    optional string attempt = 4;
+    optional ExtendedBlockProto block = 5;
+    optional RtPublication publication = 6;
+    optional uint64 remaining_ms = 7;
+}

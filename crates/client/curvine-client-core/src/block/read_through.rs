@@ -36,7 +36,7 @@ pub enum ReadFailure {
     SourceError,
 }
 
-fn refusal(outcome: Option<Outcome>) -> ReadFailure {
+pub(super) fn refusal(outcome: Option<Outcome>) -> ReadFailure {
     match outcome {
         Some(Outcome::RtBusy) => ReadFailure::Busy,
         Some(Outcome::RtBypass) => ReadFailure::Unavailable,
@@ -123,6 +123,27 @@ impl WorkerConnection {
                 term,
             }),
         }
+    }
+
+    #[cfg(feature = "read-through-poc")]
+    pub async fn connect(
+        peer: &super::read_through_control::Peer,
+        read: &GrantedRead,
+    ) -> Result<Self, ReadFailure> {
+        let g = &read.grant;
+        if !peer.is_data_peer() || peer.worker() != g.worker {
+            return Err(ReadFailure::Denied);
+        }
+        let ctx = super::read_through_control::binding(g.worker, g.term, &g.session);
+        let frame = peer.open(&ctx).await?;
+        Ok(Self {
+            frame,
+            identity: Some(WorkerIdentity {
+                worker: g.worker,
+                session: g.session.clone(),
+                term: g.term,
+            }),
+        })
     }
 
     fn permits(&self, grant: &ReadThroughGrant) -> bool {

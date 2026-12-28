@@ -324,3 +324,78 @@ pub struct ReadLoad {
     pub bytes: usize,
     pub full: bool,
 }
+
+// Explicit by presence. This is a single private mount, not a cluster default.
+// Only paths to role-specific key files are configurable, never key material.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PocConfig {
+    pub mount_id: u32,
+    pub root: String,
+    pub immutable: bool,
+    pub direct_ufs: bool,
+    pub worker_id: u32,
+    pub master_addr: std::net::SocketAddr,
+    pub worker_addr: std::net::SocketAddr,
+    pub key_dir: std::path::PathBuf,
+}
+
+impl PocConfig {
+    pub fn check(&self) -> Result<(), &'static str> {
+        if !self.immutable
+            || !self.direct_ufs
+            || self.worker_id == 0
+            || self.mount_id == 0
+            || !self.root.starts_with('/')
+            || self.root[1..]
+                .split('/')
+                .any(|v| matches!(v, "" | "." | ".."))
+            || !self.key_dir.is_absolute()
+            || self.worker_addr == self.master_addr
+            || [self.master_addr, self.worker_addr]
+                .iter()
+                .any(|x| x.port() == 0 || x.ip().is_unspecified() || x.ip().is_multicast())
+        {
+            return Err("invalid read-through scope");
+        }
+        Ok(())
+    }
+    pub fn resolve(
+        &self,
+        m: &MountInfo,
+        limits: &MasterConf,
+    ) -> Result<EligibleMount, &'static str> {
+        self.check()?;
+        if m.mount_id != self.mount_id || m.cv_path != self.root {
+            return Err("read-through mount changed");
+        }
+        ReadPolicy {
+            enabled: true,
+            immutable: self.immutable,
+            direct_ufs: self.direct_ufs,
+        }
+        .validate(m, limits)?
+        .ok_or("read-through disabled")
+    }
+}
+
+#[test]
+fn read_through_poc_is_explicit_and_scoped() {
+    assert!(crate::ClusterConf::default().read_through_poc.is_none());
+    let mut cfg = PocConfig {
+        mount_id: 1,
+        root: "/cache".into(),
+        immutable: true,
+        direct_ufs: true,
+        worker_id: 2,
+        master_addr: "127.0.0.1:10240".parse().unwrap(),
+        worker_addr: "127.0.0.1:10241".parse().unwrap(),
+        key_dir: "/fixture".into(),
+    };
+    assert!(cfg.check().is_ok());
+    cfg.immutable = false;
+    assert!(cfg.check().is_err());
+    cfg.immutable = true;
+    cfg.root = "/cache/../other".into();
+    assert!(cfg.check().is_err());
+}

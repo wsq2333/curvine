@@ -41,5 +41,6 @@ linked-hash-map = { workspace = true }
 rand = { workspace = true }
 
 [features]
+read-through-poc = ["curvine-rpc/read-through-poc"]
 default = []
 test-util = []

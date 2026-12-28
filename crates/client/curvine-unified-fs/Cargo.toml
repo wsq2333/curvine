@@ -31,6 +31,7 @@ curvine-net = { workspace = true }
 curvine-rpc = { workspace = true }
 
 [features]
+read-through-poc = ["curvine-client-core/read-through-poc","opendal-s3","opendal-oss"]
 test-util = []
 default = []
 opendal = ["dep:curvine-ufs-opendal"]

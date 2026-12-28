@@ -49,6 +49,7 @@ serde_json = { workspace = true }
 futures = { workspace = true }
 
 [features]
+read-through-poc = ["curvine-client/read-through-poc"]
 default = ["fuse3"]
 fuse2 = []
 fuse3 = []

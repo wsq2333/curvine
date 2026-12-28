@@ -18,6 +18,7 @@ curvine-build-info = { workspace = true }
 clap = { workspace = true }
 
 [features]
+read-through-poc = ["unified","curvine-unified-fs/read-through-poc"]
 default = []
 
 job-client = ["dep:curvine-transfer-client"]

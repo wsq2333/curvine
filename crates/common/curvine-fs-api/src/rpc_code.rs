@@ -109,6 +109,7 @@ pub enum RpcCode {
     WriteReplicationBlock = 84,
     AcquireReadThrough = 85,
     ReadThrough = 86,
+    ReadThroughControl = 87,
 }
 
 impl fmt::Display for RpcCode {

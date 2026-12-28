@@ -77,6 +77,9 @@ pub struct ClusterConf {
 
     pub transfer: TransferConf,
 
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_through_poc: Option<crate::read_through::PocConfig>,
+
     pub cli: CliConf,
 
     pub discovery: DiscoveryConf,
@@ -427,6 +430,7 @@ impl Default for ClusterConf {
             s3_gateway: Default::default(),
             job: Default::default(),
             transfer: Default::default(),
+            read_through_poc: None,
             cli: Default::default(),
             discovery: Default::default(),
         }

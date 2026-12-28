@@ -10,6 +10,7 @@ description = "Curvine master and worker server."
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
+read-through-poc = ["curvine-master/read-through-poc","curvine-worker/read-through-poc"]
 # fdb is off by default (like the SPDK features). Enable it with
 # --features fdb / --fdb to build the FoundationDB KV backend; the MDS then
 # rejects `kv_backend = "fdb"` at startup when compiled without it.

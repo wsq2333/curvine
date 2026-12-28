@@ -9,7 +9,7 @@ description = "Curvine master metadata service."
 
 [features]
 default = []
-read-through-poc = []
+read-through-poc = ["curvine-client-core/read-through-poc"]
 read-through-worker-test = [
     "read-through-poc",
     "dep:curvine-io",

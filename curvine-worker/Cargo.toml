@@ -9,7 +9,7 @@ description = "Curvine worker block storage service."
 
 [features]
 default = []
-read-through-poc = []
+read-through-poc = ["curvine-client-core/read-through-poc","dep:curvine-unified-fs","curvine-unified-fs/read-through-poc"]
 read-through-test-util = ["read-through-poc"]
 spdk = [
     "dep:curvine-storage-spdk",
@@ -27,6 +27,7 @@ fault-injection = [
 ]
 
 [dependencies]
+curvine-unified-fs = { workspace = true, optional = true }
 curvine-core-error = { workspace = true }
 curvine-rpc = { workspace = true }
 curvine-net = { workspace = true }
