@@ -849,7 +849,7 @@ impl MasterFilesystem {
         self.seal_stage_if(a, r, || Ok(()))
     }
 
-    fn seal_stage_if(
+    pub(in crate::master) fn seal_stage_if(
         &self,
         a: &Attempt,
         r: Receipt,
@@ -922,7 +922,7 @@ impl MasterFilesystem {
         self.publish_stage_if(a, || Ok(()))
     }
 
-    fn publish_stage_if(
+    pub(in crate::master) fn publish_stage_if(
         &self,
         a: &Attempt,
         admit: impl FnOnce() -> FsResult<()>,

@@ -75,6 +75,8 @@ type ReplyCut = Box<dyn FnMut(&RtControl, &RtResponse) -> bool + Send>;
 pub(crate) struct Control {
     #[cfg(test)]
     pub(crate) drop_reply: Option<ReplyCut>,
+    #[cfg(test)]
+    pub(crate) admission_clock: Option<Box<dyn Fn(Instant) -> Instant + Send>>,
     fs: MasterFilesystem,
     mount: EligibleMount,
     worker: u32,
@@ -92,6 +94,8 @@ impl Control {
             session: String::new(),
             #[cfg(test)]
             drop_reply: None,
+            #[cfg(test)]
+            admission_clock: None,
             grants: Grants::new(MAX, LIFE).unwrap(),
             active: None,
             done: HashMap::new(),
@@ -179,6 +183,11 @@ impl Control {
         let mut reply = ok();
         reply.request = Some(req);
         Ok(reply)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_write(&mut self) {
+        self.active.as_mut().unwrap().until = Instant::now();
     }
 
     #[cfg(test)]
@@ -331,6 +340,23 @@ impl Control {
             self.fs.abort_stage(&a.attempt).map_err(|_| Why::RtStale)?;
             Pub::RtStaleResult
         } else {
+            let until = a.until;
+            let expired = std::cell::Cell::new(false);
+            // Both callbacks run under the namespace guard. The internal
+            // Attempt starts later and cannot extend the original grant.
+            let admit = || {
+                let now = Instant::now();
+                #[cfg(test)]
+                let now = self
+                    .admission_clock
+                    .as_ref()
+                    .map_or(now, |clock| clock(until));
+                if now >= until {
+                    expired.set(true);
+                    return Err(FsError::common("expired read-through grant"));
+                }
+                Ok(())
+            };
             if op == RtOp::RtCommit {
                 let r = q.receipt.as_ref().ok_or(Why::RtInvalid)?;
                 if let Some(old) = &a.receipt {
@@ -338,38 +364,48 @@ impl Control {
                         return Err(Why::RtInvalid);
                     }
                 } else {
-                    if Instant::now() >= a.until
-                        || curvine_proto::StorageTypeProto::from_i32(r.storage).is_none()
-                    {
+                    if curvine_proto::StorageTypeProto::from_i32(r.storage).is_none() {
                         return Err(Why::RtStale);
                     }
-                    self.fs
-                        .seal_stage(
-                            &a.attempt,
-                            Receipt {
-                                block: r.block,
-                                worker: self.worker,
-                                session: q.session.clone(),
-                                storage: r.storage.into(),
-                                offset: r.offset,
-                                contiguous: r.contiguous,
-                                eof: r.eof,
-                                closed: r.closed,
-                                etag: r.etag.clone(),
-                                ufs_mtime: r.mtime,
-                            },
-                        )
-                        .map_err(|_| Why::RtStale)?;
+                    let sealed = self.fs.seal_stage_if(
+                        &a.attempt,
+                        Receipt {
+                            block: r.block,
+                            worker: self.worker,
+                            session: q.session.clone(),
+                            storage: r.storage.into(),
+                            offset: r.offset,
+                            contiguous: r.contiguous,
+                            eof: r.eof,
+                            closed: r.closed,
+                            etag: r.etag.clone(),
+                            ufs_mtime: r.mtime,
+                        },
+                        admit,
+                    );
+                    if sealed.is_err() && !expired.get() {
+                        return Err(Why::RtStale);
+                    }
                     a.receipt = Some(r.clone());
                 }
             }
             if a.receipt.is_none() {
                 return Ok(publication(Pub::RtUnknown));
             }
-            match self.fs.publish_stage(&a.attempt) {
-                Ok(Publication::Published | Publication::AlreadyPublished) => Pub::RtPublished,
-                Ok(Publication::Conflict) => Pub::RtConflict,
-                Ok(Publication::Stale) => Pub::RtStaleResult,
+            // Status can start a rename too. Confirmation of an existing
+            // intent never calls admit, even after the original deadline.
+            let published = (!expired.get()).then(|| self.fs.publish_stage_if(&a.attempt, admit));
+            match published {
+                Some(Ok(Publication::Published | Publication::AlreadyPublished)) => {
+                    Pub::RtPublished
+                }
+                Some(Ok(Publication::Conflict)) => Pub::RtConflict,
+                Some(Ok(Publication::Stale)) => Pub::RtStaleResult,
+                // The checked receipt certifies writer exit. Only an explicit
+                // pre-mutation deadline failure permits local abandonment.
+                _ if expired.get() && self.fs.abort_stage(&a.attempt).unwrap_or(false) => {
+                    Pub::RtStaleResult
+                }
                 _ => return Ok(publication(Pub::RtUnknown)),
             }
         };

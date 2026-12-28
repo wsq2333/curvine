@@ -103,3 +103,168 @@ fn read_through_control_abandon_orders_and_expiry() {
     );
     c.dispatch(WorkerMaster, &abandon(&next)).unwrap();
 }
+
+fn commit(c: &mut Control, fs: &MasterFilesystem, m: &EligibleMount) -> RtControl {
+    let p = claimed(c, fs, m, 101, "/cache/object");
+    let prepared = c.dispatch(WorkerMaster, &p).unwrap();
+    RtControl {
+        op: RtCommit as i32,
+        attempt: prepared.attempt.unwrap(),
+        verified: None,
+        receipt: Some(curvine_proto::RtReceipt {
+            block: prepared.block.unwrap().id,
+            storage: StorageType::Ssd.into(),
+            offset: 0,
+            contiguous: 42,
+            eof: true,
+            closed: true,
+            etag: "\"v1\"".into(),
+            mtime: 123,
+        }),
+        ..p
+    }
+}
+
+fn status(q: &RtControl) -> RtControl {
+    RtControl {
+        op: RtStatus as i32,
+        receipt: None,
+        ..q.clone()
+    }
+}
+
+#[test]
+fn read_through_control_status_cannot_start_late_rename() {
+    use curvine_proto::RtPublication::*;
+    let (mut log, fs, m) = logged();
+    let mut c = registered(&fs, &m);
+    // Keep the journal slot busy until the first commit has sealed the data.
+    {
+        let old = claim(&fs, &m, 80);
+        fs.begin_stage(&old).unwrap();
+        assert!(fs.abort_stage(&old).unwrap());
+    }
+    assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().waiting, 1);
+    let q = commit(&mut c, &fs, &m);
+    assert_eq!(
+        c.dispatch(WorkerMaster, &q).unwrap().publication,
+        Some(RtUnknown as i32)
+    );
+    assert!(!fs.exists("/cache/object").unwrap());
+    assert!(c.dispatch(WorkerMaster, &abandon(&q)).is_err());
+    log.apply(&fs);
+    assert_eq!(fs.sweep_at(None, 64, i64::MAX).unwrap().removed, 1);
+    c.expire_write();
+    let reply = c.dispatch(WorkerMaster, &status(&q)).unwrap();
+    assert!(
+        !fs.exists("/cache/object").unwrap(),
+        "Status published after grant expiry"
+    );
+    assert_eq!(reply.publication, Some(RtStaleResult as i32));
+    assert!(fs.fs_dir.read().take_entries().is_empty());
+    let next = claimed(&mut c, &fs, &m, 102, "/cache/next");
+    c.dispatch(WorkerMaster, &next).unwrap();
+    c.dispatch(WorkerMaster, &abandon(&next)).unwrap();
+}
+
+#[test]
+fn read_through_control_deadline_under_lock() {
+    use curvine_proto::RtPublication::*;
+    use std::sync::mpsc;
+    for stop_at in [1, 2] {
+        let (_log, fs, m) = logged();
+        let mut c = registered(&fs, &m);
+        let q = commit(&mut c, &fs, &m);
+        let (reached, waiting) = mpsc::sync_channel(1);
+        let (resume, paused) = mpsc::sync_channel(1);
+        let calls = std::cell::Cell::new(0);
+        c.admission_clock = Some(Box::new(move |until| {
+            calls.set(calls.get() + 1);
+            if calls.get() != stop_at {
+                return until - Duration::from_nanos(1);
+            }
+            reached.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            if stop_at == 1 {
+                until
+            } else {
+                until + Duration::from_nanos(1)
+            }
+        }));
+        std::thread::scope(|scope| {
+            let task = scope.spawn(|| c.dispatch(WorkerMaster, &q));
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(fs.fs_dir.try_read().is_err());
+            resume.send(()).unwrap();
+            assert_eq!(
+                task.join().unwrap().unwrap().publication,
+                Some(RtStaleResult as i32)
+            );
+        });
+        assert_eq!(
+            c.dispatch(WorkerMaster, &q).unwrap().publication,
+            Some(RtStaleResult as i32)
+        );
+        c.dispatch(
+            WorkerMaster,
+            &RtControl {
+                op: RtFinish as i32,
+                ..abandon(&q)
+            },
+        )
+        .unwrap();
+        let entries = fs.fs_dir.read().take_entries();
+        assert!(!entries.iter().any(|e| matches!(e, JournalEntry::Rename(_))));
+        assert_eq!(
+            entries
+                .iter()
+                .any(|e| matches!(e, JournalEntry::CompleteFile(_))),
+            stop_at == 2
+        );
+        assert!(!fs.exists("/cache/object").unwrap());
+        let next = claimed(&mut c, &fs, &m, 201, "/cache/object");
+        c.dispatch(WorkerMaster, &next).unwrap();
+        c.dispatch(WorkerMaster, &abandon(&next)).unwrap();
+    }
+}
+
+#[test]
+fn read_through_control_late_confirmation_is_not_new_publication() {
+    use curvine_proto::RtPublication::*;
+    let (mut log, fs, m) = logged();
+    let mut c = registered(&fs, &m);
+    let q = commit(&mut c, &fs, &m);
+    assert_eq!(
+        c.dispatch(WorkerMaster, &q).unwrap().publication,
+        Some(RtUnknown as i32)
+    );
+    c.expire_write();
+    fs.fs_dir
+        .write()
+        .fills
+        .as_mut()
+        .unwrap()
+        .attempts
+        .expire_internal_grant();
+    assert!(c.dispatch(WorkerMaster, &abandon(&q)).is_err());
+    assert_eq!(
+        c.dispatch(WorkerMaster, &status(&q)).unwrap().publication,
+        Some(RtUnknown as i32)
+    );
+    let ops = fs.fs_dir.read().take_entries();
+    assert_eq!(
+        ops.iter()
+            .filter(|e| matches!(e, JournalEntry::Rename(_)))
+            .count(),
+        1
+    );
+    log.apply_ops(ops);
+    for request in [status(&q), q] {
+        assert_eq!(
+            c.dispatch(WorkerMaster, &request).unwrap().publication,
+            Some(RtPublished as i32)
+        );
+    }
+    assert!(fs.fs_dir.read().take_entries().is_empty());
+    assert_eq!(fs.file_status("/cache/object").unwrap().len, 42);
+}

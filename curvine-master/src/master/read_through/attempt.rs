@@ -227,6 +227,11 @@ impl Attempts {
             .is_some_and(|o| o.lease.ptr_eq(&Arc::downgrade(&a.lease)) && o.ticket == a.ticket)
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_internal_grant(&mut self) {
+        self.book.expire(Instant::now() + self.book.ttl);
+    }
+
     pub(crate) fn awaiting_publication(&self) -> bool {
         self.live_writer()
             && self
@@ -246,12 +251,14 @@ impl Attempts {
             && a.epoch == epoch
             && self.owns(a)
             && a.object.generation() == self.generation
-            && self
-                .owner
-                .as_ref()
-                .is_some_and(|o| o.phase == Phase::Confirmed)
         {
-            return Ok(Phase::Confirmed);
+            // The first rename is already fenced. Expiry cannot undo that
+            // intent or prevent checking its exact journal acknowledgement.
+            if let Some(phase @ (Phase::Publishing | Phase::Confirmed)) =
+                self.owner.as_ref().map(|o| o.phase)
+            {
+                return Ok(phase);
+            }
         }
         self.book.expire(now);
         let e = self.book.entries.get(&a.ticket).ok_or(Outcome::RtStale)?;
