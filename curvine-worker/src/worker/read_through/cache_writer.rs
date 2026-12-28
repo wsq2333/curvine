@@ -23,6 +23,8 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
+mod disk;
+
 const SLOTS: usize = 4;
 const CAPACITY: usize = 4 << 20;
 
@@ -51,7 +53,7 @@ impl FillBudget {
         CAPACITY - self.bytes.available_permits()
     }
 
-    pub fn try_start(self: &Arc<Self>, length: i64) -> Option<(Producer, Fill)> {
+    pub(super) fn try_start(self: &Arc<Self>, length: i64) -> Option<(Producer, Fill)> {
         if length <= 0 {
             return None;
         }
@@ -78,12 +80,12 @@ struct Chunk {
     _bytes: OwnedSemaphorePermit,
 }
 
-pub struct Producer {
+pub(super) struct Producer {
     tx: mpsc::Sender<Chunk>,
     budget: Arc<FillBudget>,
 }
 
-pub struct Pending {
+pub(super) struct Pending {
     slot: mpsc::OwnedPermit<Chunk>,
     budget: Arc<FillBudget>,
     chunk: Chunk,
@@ -91,7 +93,7 @@ pub struct Pending {
 
 impl Producer {
     // Take ownership: failure or cancellation cannot leave a reusable producer.
-    pub fn prepare(self, offset: i64, data: &DataSlice, eof: bool) -> Option<Pending> {
+    pub(super) fn prepare(self, offset: i64, data: &DataSlice, eof: bool) -> Option<Pending> {
         if matches!(data, DataSlice::IOSlice(_))
             || !(1..=READ_THROUGH_MAX_FRAME as usize).contains(&data.len())
         {
@@ -122,7 +124,7 @@ impl Producer {
 
 impl Pending {
     /// Only called after successful foreground delivery.
-    pub fn sent(self) -> Option<Producer> {
+    pub(super) fn sent(self) -> Option<Producer> {
         let terminal = self.chunk.eof;
         let tx = self.slot.send(self.chunk);
         (!terminal).then_some(Producer {
@@ -141,6 +143,10 @@ pub struct Fill {
 impl Fill {
     /// Blocking writer only. Keep the bytes charged across the write callback.
     pub fn drain(&mut self, mut write: impl FnMut(i64, &[u8]) -> FsResult<()>) -> FsResult<()> {
+        self.consume(|offset, data| write(offset, data.as_slice()))
+    }
+
+    fn consume(&mut self, mut write: impl FnMut(i64, &DataSlice) -> FsResult<()>) -> FsResult<()> {
         // Drop the queue on every exit, including a failed disk write.
         let mut rx = self
             .rx
@@ -158,7 +164,7 @@ impl Fill {
             {
                 break;
             }
-            write(offset, &chunk.data)?;
+            write(offset, &DataSlice::Bytes(chunk.data))?;
             if chunk.eof {
                 return Ok(());
             }
