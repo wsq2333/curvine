@@ -812,6 +812,15 @@ fn live(wm: &WorkerManager, a: &Attempt) -> FsResult<()> {
 }
 impl MasterFilesystem {
     pub fn seal_stage(&self, a: &Attempt, r: Receipt) -> FsResult<()> {
+        self.seal_stage_if(a, r, || Ok(()))
+    }
+
+    fn seal_stage_if(
+        &self,
+        a: &Attempt,
+        r: Receipt,
+        admit: impl FnOnce() -> FsResult<()>,
+    ) -> FsResult<()> {
         let mut d = self.fs_dir.write();
         let phase = self.check_attempt(&mut d, a)?;
         let src = d.stage_path(a)?;
@@ -845,6 +854,7 @@ impl MasterFilesystem {
             locations: vec![BlockLocation::new(r.worker, r.storage)],
         };
         let settlement = WorkerManager::settle_snapshot(std::slice::from_ref(&commit));
+        admit()?;
         d.complete_file(
             src.path(),
             &mut n,
@@ -875,8 +885,16 @@ impl MasterFilesystem {
     }
 
     pub fn publish_stage(&self, a: &Attempt) -> FsResult<Publication> {
+        self.publish_stage_if(a, || Ok(()))
+    }
+
+    fn publish_stage_if(
+        &self,
+        a: &Attempt,
+        admit: impl FnOnce() -> FsResult<()>,
+    ) -> FsResult<Publication> {
         let mut d = self.fs_dir.write();
-        let outcome = self.publish_stage_locked(&mut d, a)?;
+        let outcome = self.publish_stage_locked(&mut d, a, admit)?;
         if outcome == Publication::Published && self.conf.read_cache_reservation_enabled {
             let completion = self.enroll_fill(&mut d, a).ok().flatten();
             drop(d);
@@ -890,7 +908,12 @@ impl MasterFilesystem {
         Ok(outcome)
     }
 
-    fn publish_stage_locked(&self, d: &mut FsDir, a: &Attempt) -> FsResult<Publication> {
+    fn publish_stage_locked(
+        &self,
+        d: &mut FsDir,
+        a: &Attempt,
+        admit: impl FnOnce() -> FsResult<()>,
+    ) -> FsResult<Publication> {
         use Publication::*;
         if d.fills.as_ref().is_some_and(|t| {
             t.state == TrialState::Halted
@@ -970,6 +993,9 @@ impl MasterFilesystem {
                 return Ok(Unknown);
             }
         }
+        // Fence only a new rename, under both guards. Once an intent has
+        // been issued, expiry must not turn an unknown outcome into an abort.
+        admit()?;
         if !d
             .journal_writer
             .expect_fill(src.path(), Some(target.path()), epoch.term)

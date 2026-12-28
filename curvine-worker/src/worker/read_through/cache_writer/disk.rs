@@ -39,10 +39,23 @@ impl Fill {
         worker: u32,
         block: &ExtendedBlock,
     ) -> FsResult<BlockMeta> {
+        self.write_block_if(store, worker, block, || Ok(()))
+    }
+
+    /// Check the original read deadline between blocking operations. Never
+    /// abandon a live syscall or release its writer permit on a timer.
+    pub fn write_block_if(
+        &mut self,
+        store: &BlockStore,
+        worker: u32,
+        block: &ExtendedBlock,
+        check: impl Fn() -> FsResult<()>,
+    ) -> FsResult<BlockMeta> {
         let result = self.write_inner(
             store,
             worker,
             block,
+            check,
             #[cfg(test)]
             None,
         );
@@ -57,6 +70,7 @@ impl Fill {
         store: &BlockStore,
         worker: u32,
         block: &ExtendedBlock,
+        check: impl Fn() -> FsResult<()>,
         #[cfg(test)] fault: Option<Fault>,
     ) -> FsResult<BlockMeta> {
         if self.rx.is_none()
@@ -70,12 +84,14 @@ impl Fill {
         {
             return Err(FsError::invalid_argument("invalid fill allocation"));
         }
+        check()?;
         let _lease = store
             .ordinary_write_lease(block.id)?
             .ok_or_else(|| FsError::invalid_argument("replication writer"))?;
         if store.get_raw_block_opt(block.id)?.is_some() {
             return Err(FsError::invalid_argument("fill block already exists"));
         }
+        check()?;
         let pending = store.open_block(block)?;
         let mut uncertain = false;
         let result = (|| {
@@ -85,6 +101,7 @@ impl Fill {
             {
                 return Err(FsError::invalid_argument("invalid fill placement"));
             }
+            check()?;
             let mut writer = store.open_writer(&pending, 0)?;
             let written = (|| -> FsResult<()> {
                 self.consume(|pos, data| {
@@ -101,6 +118,7 @@ impl Fill {
                     };
                     #[cfg(not(test))]
                     let input = data;
+                    check()?;
                     writer.write_region(input)?;
                     if writer.block_pos() != pos + data.len() as i64 {
                         return Err(FsError::invalid_argument("short fill write"));
@@ -111,8 +129,11 @@ impl Fill {
                 if fault == Some(Fault::Flush) {
                     return Err(FsError::invalid_argument("injected flush failure"));
                 }
+                check()?;
                 writer.flush()?;
+                check()?;
                 writer.sync_data()?;
+                check()?;
                 if writer.block_pos() != block.len || writer.durable_len()? != block.len {
                     return Err(FsError::invalid_argument("fill extent mismatch"));
                 }
@@ -125,7 +146,9 @@ impl Fill {
             }
             let checksum = writer.take_checksum();
             drop(writer);
+            check()?;
             store.finalize_block_with_checksum(block, checksum)?;
+            check()?;
             let meta = store.get_block(block.id)?;
             if meta.id() != block.id
                 || !meta.is_final()
@@ -210,8 +233,8 @@ mod tests {
                 store.set_force_transient_abort_failure_for_test(true);
             }
             let result = match mode {
-                "short" => fill.write_inner(&store, worker, &block, Some(Fault::Short)),
-                "flush" => fill.write_inner(&store, worker, &block, Some(Fault::Flush)),
+                "short" => fill.write_inner(&store, worker, &block, || Ok(()), Some(Fault::Short)),
+                "flush" => fill.write_inner(&store, worker, &block, || Ok(()), Some(Fault::Flush)),
                 "wrong-worker" => fill.write_block(&store, worker.wrapping_add(1), &block),
                 _ => fill.write_block(&store, worker, &block),
             };
@@ -240,6 +263,23 @@ mod tests {
                 );
             }
         }
+        // Simulate finalize returning after expiry. The local error path
+        // must leave the Final replica for the Master's normal deletion.
+        block.id += 1;
+        let (tx, mut fill) = b.try_start(block.len).unwrap();
+        let tx = send(tx, 0, false).unwrap();
+        assert!(send(tx, 4, true).is_none());
+        let result = fill.write_block_if(&store, worker, &block, || {
+            if store
+                .get_raw_block_opt(block.id)?
+                .is_some_and(|m| m.is_final())
+            {
+                return Err(FsError::io(std::io::ErrorKind::TimedOut.into()));
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(FsError::IO(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+        assert!(store.get_block(block.id).unwrap().is_final());
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

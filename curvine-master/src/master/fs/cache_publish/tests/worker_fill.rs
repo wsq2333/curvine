@@ -30,6 +30,7 @@ use curvine_worker::{
         EndpointBudget, ReadBudget,
     },
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
@@ -54,8 +55,22 @@ enum Case {
     Replace,
     Conflict,
     LostAck,
+    StartExpiry,
+    WriteExpiry,
+    FinalExpiry,
+    LockExpiry,
+    LateAck,
     NoTime,
     CompleteError,
+}
+
+impl Case {
+    fn expires_before_publication(self) -> bool {
+        matches!(
+            self,
+            Self::StartExpiry | Self::WriteExpiry | Self::FinalExpiry | Self::LockExpiry
+        )
+    }
 }
 
 // The HTTP fixture in curvine-worker checks HEAD and If-Match. Here each
@@ -119,7 +134,38 @@ impl Reader for Source {
     }
 }
 
+// One monotonic budget from grant issuance. Only the test clock can
+// advance to the exact boundary without making the foreground time out.
+#[derive(Clone)]
+struct Deadline {
+    until: Instant,
+    expired: Arc<AtomicBool>,
+}
+
+impl Deadline {
+    fn expire(&self) {
+        self.expired.store(true, Ordering::Release);
+    }
+
+    fn check(&self) -> FsResult<()> {
+        let now = if self.expired.load(Ordering::Acquire) {
+            self.until
+        } else {
+            Instant::now()
+        };
+        if now >= self.until {
+            return Err(FsError::io(std::io::ErrorKind::TimedOut.into()));
+        }
+        Ok(())
+    }
+}
+
+fn timed_out(e: &FsError) -> bool {
+    matches!(e, FsError::IO(io) if io.kind() == std::io::ErrorKind::TimedOut)
+}
+
 struct Written {
+    deadline: Deadline,
     attempt: Attempt,
     inode: i64,
     block: i64,
@@ -137,7 +183,7 @@ struct Job {
     request: AcquireReadThroughRequest,
     store: BlockStore,
     worker: u32,
-    deadline: Instant,
+    deadline: Deadline,
 }
 
 impl Job {
@@ -157,9 +203,7 @@ impl Job {
             self.worker,
             "s",
         );
-        if Instant::now() >= self.deadline {
-            return Err(stale());
-        }
+        self.deadline.check()?;
         let attempt = self.fs.claim_fill(&v, req)?;
         let allocate = || -> FsResult<_> {
             if attempt.object() != &opened
@@ -169,12 +213,13 @@ impl Job {
             {
                 return Err(stale());
             }
+            self.deadline.check()?;
             let inode = self.fs.begin_stage(&attempt)?;
+            self.deadline.check()?;
             let located = self.fs.allocate_stage_block(&attempt)?;
             if located.locs.len() != 1
                 || located.locs[0].worker_id != self.worker
                 || located.has_spdk
-                || Instant::now() >= self.deadline
             {
                 return Err(stale());
             }
@@ -190,8 +235,11 @@ impl Job {
         };
         block.len = opened.length();
         let _ = ready.send(block.id);
-        let result = fill.write_block(&self.store, self.worker, &block);
+        // After allocation, return the attempt even on timeout for normal cleanup.
+        let result =
+            fill.write_block_if(&self.store, self.worker, &block, || self.deadline.check());
         Ok(Written {
+            deadline: self.deadline,
             attempt,
             inode,
             block: block.id,
@@ -212,9 +260,15 @@ async fn drive(
 ) -> Option<Written> {
     let worker = store.worker_id().unwrap();
     let len = bytes.len() as i64;
-    let (v, req) = read_request(fs, mount, 1, len, worker, "s");
+    let request_id = if case == Case::Publish { 4 } else { 1 };
+    let (v, req) = read_request(fs, mount, request_id, len, worker, "s");
     let start = Instant::now();
-    let mut book = Grants::new(2, LIMIT).unwrap();
+    let grant_ttl = LIMIT;
+    let mut book = Grants::new(2, grant_ttl).unwrap();
+    let deadline = Deadline {
+        until: start + LIMIT.min(grant_ttl),
+        expired: Arc::default(),
+    };
     let grant = v.acquire(&mut book, start, &req).grant.unwrap();
     let close = grant.ticket.clone();
     let object = ReadObject::resolve(mount, v.generation, v.target, len, v.version).unwrap();
@@ -265,7 +319,7 @@ async fn drive(
         request: req.clone(),
         worker,
         store: store.clone(),
-        deadline: start + LIMIT,
+        deadline: deadline.clone(),
     };
     let server = serve_one(&mut peer, &limits, LIMIT, LIMIT, |ticket| async {
         let obj = v.claim(&mut book, Instant::now(), &ticket)?;
@@ -280,11 +334,17 @@ async fn drive(
         if case == Case::Stall {
             finished.await.unwrap();
         }
+        if case == Case::StartExpiry {
+            deadline.expire();
+        }
         let result = tokio::task::spawn_blocking(move || job.write(obj, mtime, fill, ready))
             .await
             .unwrap();
         if matches!(case, Case::Busy | Case::NoPlacement) {
             assert!(result.is_err());
+            None
+        } else if result.as_ref().is_err_and(timed_out) {
+            assert!(deadline.check().is_err());
             None
         } else {
             Some(result.unwrap())
@@ -307,16 +367,21 @@ async fn drive(
                 channel.close().await.unwrap();
                 break;
             }
-            if case == Case::Revoke && got == FRAME {
+            if matches!(case, Case::Revoke | Case::WriteExpiry) && got == FRAME {
                 let block = allocated.take().unwrap().await.unwrap();
                 while fills.in_use() != 0 {
                     tokio::task::yield_now().await;
                 }
                 assert!(!store.get_raw_block_opt(block).unwrap().unwrap().is_final());
+                if case == Case::WriteExpiry {
+                    deadline.expire();
+                }
                 let mut second = req.clone();
                 second.request_id += 1;
                 assert!(fs.claim_fill(&v, &second).is_err());
-                assert!(fs.free(v.target, false).is_err());
+                if case == Case::Revoke {
+                    assert!(fs.free(v.target, false).is_err());
+                }
                 assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().waiting, 1);
                 assert!(store.get_raw_block_opt(block).unwrap().is_some());
             }
@@ -372,6 +437,32 @@ fn run(len: usize, case: Case) {
     if case != Case::NoPlacement {
         worker_on(&fs, worker);
     }
+    let next = if case.expires_before_publication() {
+        run_once(
+            len,
+            case,
+            &mut log,
+            fs.clone(),
+            mount.clone(),
+            store.clone(),
+        );
+        // A new miss on the same namespace, worker and disk must be able to publish.
+        Case::Publish
+    } else {
+        case
+    };
+    run_once(len, next, &mut log, fs, mount, store);
+}
+
+fn run_once(
+    len: usize,
+    case: Case,
+    log: &mut TrialLog,
+    fs: MasterFilesystem,
+    mount: EligibleMount,
+    store: BlockStore,
+) {
+    let worker = store.worker_id().unwrap();
     let owner = (case == Case::Busy).then(|| {
         let (v, req) = read_request(&fs, &mount, 3, len as i64, worker, "s");
         fs.claim_fill(&v, &req).unwrap()
@@ -394,24 +485,26 @@ fn run(len: usize, case: Case) {
         .enable_all()
         .build()
         .unwrap();
-    let deadline = Instant::now() + LIMIT;
-    let written = rt.block_on(async {
-        tokio::time::timeout(LIMIT, drive(&fs, &mount, &store, &bytes, case))
-            .await
-            .unwrap()
-    });
+    // Dropping a timed-out join would detach the blocking writer. The RPC
+    // keeps its own limits; only the harness waits for the writer to exit.
+    let written = rt.block_on(drive(&fs, &mount, &store, &bytes, case));
     assert!(!fs.exists("/cache/object").unwrap());
-    if matches!(case, Case::NoTime | Case::Busy | Case::NoPlacement) {
-        assert!(written.is_none());
+    if written.is_none() {
+        // Expiry before allocation can leave an empty stage, but never a block.
         if let Some(a) = owner {
             assert_eq!(fs.fill_phase(&a).unwrap(), Phase::Claimed);
             assert!(fs.abort_stage(&a).unwrap());
         }
+        if !matches!(case, Case::Busy | Case::NoTime) {
+            log.apply(&fs);
+            let swept = fs.sweep_at(None, 1, i64::MAX).unwrap();
+            if case == Case::NoPlacement || swept.waiting != 0 {
+                assert_eq!(swept.waiting, 1);
+                log.apply(&fs);
+                assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
+            }
+        }
         if case == Case::NoPlacement {
-            log.apply(&fs);
-            assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().waiting, 1);
-            log.apply(&fs);
-            assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().removed, 1);
             worker_on(&fs, worker);
             let (v, req) = read_request(&fs, &mount, 2, len as i64, worker, "s");
             let next = fs.claim_fill(&v, &req).unwrap();
@@ -419,9 +512,17 @@ fn run(len: usize, case: Case) {
         }
         assert_eq!(scheduled(), 0);
         assert_eq!(store.block_count().unwrap(), 0);
+        assert!(
+            matches!(
+                case,
+                Case::StartExpiry | Case::NoTime | Case::Busy | Case::NoPlacement
+            ),
+            "unexpected early abandonment: {case:?}"
+        );
         return;
     }
     let Written {
+        deadline,
         attempt: a,
         inode,
         block,
@@ -433,10 +534,15 @@ fn run(len: usize, case: Case) {
     let path = a.object.target().to_owned();
     assert!(fs.file_status_by_id("/x", Some(inode)).is_err());
     assert_eq!(scheduled(), mount.block_size());
-    assert!(Instant::now() < deadline);
+    let publish = || fs.publish_stage_if(&a, || deadline.check());
     let mut winner = None;
     let mut freed = false;
-    if matches!(case, Case::Stall | Case::Cancel | Case::CompleteError) {
+    if result.as_ref().is_err_and(timed_out) {
+        // A late finalize can leave a Final block. Only the Master may remove it.
+        if case == Case::WriteExpiry {
+            assert!(store.get_raw_block_opt(block).unwrap().is_none());
+        }
+    } else if matches!(case, Case::Stall | Case::Cancel | Case::CompleteError) {
         assert!(result.is_err());
         assert!(store.get_raw_block_opt(block).unwrap().is_none());
     } else {
@@ -465,10 +571,17 @@ fn run(len: usize, case: Case) {
             etag,
             ufs_mtime: mtime,
         };
+        if case == Case::FinalExpiry {
+            deadline.expire();
+        }
+        let sealed = fs.seal_stage_if(&a, receipt, || deadline.check());
         if case == Case::Revoke {
-            assert!(fs.seal_stage(&a, receipt).is_err());
+            assert!(sealed.is_err());
+        } else if sealed.as_ref().is_err_and(timed_out) {
+            assert_eq!(fs.fill_phase(&a).unwrap(), Phase::Writing);
+            assert_eq!(scheduled(), mount.block_size());
         } else {
-            fs.seal_stage(&a, receipt).unwrap();
+            sealed.unwrap();
             assert_eq!(scheduled(), len as i64);
             assert!(!fs.exists(&path).unwrap());
             match case {
@@ -478,7 +591,7 @@ fn run(len: usize, case: Case) {
                     std::thread::scope(|scope| {
                         let publisher = scope.spawn(|| {
                             barrier.wait();
-                            fs.publish_stage(&a).unwrap()
+                            publish().unwrap()
                         });
                         barrier.wait();
                         freed = fs.free(&path, false).is_ok();
@@ -496,7 +609,7 @@ fn run(len: usize, case: Case) {
                 }
                 Case::Replay => {
                     *fs.fs_dir.read().journal_writer.cut.lock() = Some(true);
-                    assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Unknown);
+                    assert_eq!(publish().unwrap(), Publication::Unknown);
                     assert!(fs.fill_generation().is_err());
                     assert_eq!(scheduled(), len as i64);
                     assert!(!pending(block));
@@ -548,9 +661,36 @@ fn run(len: usize, case: Case) {
                         .unwrap();
                     winner = Some(d.file_status(&inp).unwrap().id);
                 }
-                Case::Publish | Case::LostAck => {
-                    assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Unknown);
-                    assert_eq!(fs.publish_stage(&a).unwrap(), Publication::Unknown);
+                Case::LockExpiry | Case::Publish | Case::LostAck | Case::LateAck => 'publication: {
+                    let issued = if case == Case::LockExpiry {
+                        let guard = fs.fs_dir.write();
+                        let barrier = std::sync::Barrier::new(2);
+                        std::thread::scope(|scope| {
+                            let publisher = scope.spawn(|| {
+                                deadline.check().unwrap();
+                                barrier.wait();
+                                publish()
+                            });
+                            barrier.wait();
+                            deadline.expire();
+                            drop(guard);
+                            publisher.join().unwrap()
+                        })
+                    } else {
+                        publish()
+                    };
+                    if issued.as_ref().is_err_and(timed_out) {
+                        assert_eq!(fs.fill_phase(&a).unwrap(), Phase::Sealed);
+                        break 'publication;
+                    }
+                    assert_ne!(case, Case::LockExpiry);
+                    assert_eq!(issued.unwrap(), Publication::Unknown);
+                    if case == Case::LateAck {
+                        deadline.expire();
+                        assert_eq!(fs.sweep_at(None, 1, i64::MAX).unwrap().waiting, 1);
+                        assert!(!pending(block));
+                    }
+                    assert_eq!(publish().unwrap(), Publication::Unknown);
                     let ops = fs.fs_dir.read().take_entries();
                     assert_eq!(
                         ops.iter()
@@ -559,11 +699,10 @@ fn run(len: usize, case: Case) {
                         1
                     );
                     log.apply_ops(ops);
-                    assert!(Instant::now() < deadline);
-                    let confirmed = fs.publish_stage(&a).unwrap();
-                    if case == Case::LostAck {
+                    let confirmed = publish().unwrap();
+                    if matches!(case, Case::LostAck | Case::LateAck) {
                         // Discard the confirmation and retry with the original capability.
-                        assert_eq!(fs.publish_stage(&a).unwrap(), Publication::AlreadyPublished);
+                        assert_eq!(publish().unwrap(), Publication::AlreadyPublished);
                     }
                     assert_eq!(confirmed, Publication::Published);
                     assert!(fs.fs_dir.read().take_entries().is_empty());
@@ -590,8 +729,21 @@ fn run(len: usize, case: Case) {
             } else {
                 Publication::Stale
             };
-            assert_eq!(fs.publish_stage(&a).unwrap(), expected);
+            if !matches!(
+                case,
+                Case::LockExpiry | Case::Publish | Case::LostAck | Case::LateAck
+            ) {
+                assert_eq!(publish().unwrap(), expected);
+            }
         }
+    }
+    if case.expires_before_publication() {
+        assert!(deadline.check().is_err_and(|e| timed_out(&e)));
+        assert!(!fs.exists(&path).unwrap());
+        assert!(!pending(block));
+        let ops = fs.fs_dir.read().take_entries();
+        assert!(!ops.iter().any(|e| matches!(e, JournalEntry::Rename(_))));
+        log.apply_ops(ops);
     }
     let reserved = scheduled();
     fs.abort_stage(&a).unwrap();
@@ -648,9 +800,15 @@ fn run(len: usize, case: Case) {
         assert_eq!(fs.file_status(&path).unwrap().id, id);
     } else {
         assert!(!fs.exists(&path).unwrap());
-        let (v, req) = read_request(&fs, &mount, 2, len as i64, worker, "s");
-        let next = fs.claim_fill(&v, &req).unwrap();
-        assert!(fs.abort_stage(&next).unwrap());
+        assert!(
+            !matches!(case, Case::Publish | Case::LostAck | Case::LateAck),
+            "unexpected abandonment: {case:?}"
+        );
+        if !case.expires_before_publication() {
+            let (v, req) = read_request(&fs, &mount, 2, len as i64, worker, "s");
+            let next = fs.claim_fill(&v, &req).unwrap();
+            assert!(fs.abort_stage(&next).unwrap());
+        }
     }
 }
 
@@ -686,6 +844,19 @@ fn read_through_worker_fill_abandonment() {
             },
             case,
         );
+    }
+}
+
+#[test]
+fn read_through_worker_fill_expiry() {
+    for case in [
+        Case::StartExpiry,
+        Case::WriteExpiry,
+        Case::FinalExpiry,
+        Case::LockExpiry,
+        Case::LateAck,
+    ] {
+        run(FRAME + 1, case);
     }
 }
 
