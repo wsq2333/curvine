@@ -3,6 +3,7 @@
 
 //! Subprocess probe for curvine-tests/regression/read_through, no embedded cluster.
 #![recursion_limit = "512"]
+use curvine_client_core::block::read_through::ReadFailure;
 use curvine_client_core::block::read_through_control::{Pair, Peer};
 use curvine_config::ClusterConf;
 use curvine_core_error::CommonResult;
@@ -14,12 +15,29 @@ use curvine_runtime::runtime::RpcRuntime;
 use curvine_unified_fs::{UnifiedFileSystem, UnifiedReader};
 use std::sync::Arc;
 
-async fn read(client: &UnifiedFileSystem, path: &Path, expected: &[u8]) -> CommonResult<()> {
-    let mut reader = Box::pin(client.open(path)).await?;
+struct Rejected {
+    stage: &'static str,
+    delivered: usize,
+    reason: Option<ReadFailure>,
+}
+
+async fn read(client: &UnifiedFileSystem, path: &Path, expected: &[u8]) -> Result<(), Rejected> {
+    let mut reader = Box::pin(client.open(path)).await.map_err(|_| Rejected {
+        stage: "open",
+        delivered: 0,
+        reason: None,
+    })?;
     let mut buf = vec![0; 128 << 10];
     let mut pos = 0;
     loop {
-        let n = reader.read(&mut buf).await?;
+        let n = reader.read(&mut buf).await.map_err(|_| Rejected {
+            stage: "read",
+            delivered: pos,
+            reason: match &reader {
+                UnifiedReader::ReadThrough(r) => r.failure(),
+                _ => None,
+            },
+        })?;
         if n == 0 {
             break;
         }
@@ -28,7 +46,11 @@ async fn read(client: &UnifiedFileSystem, path: &Path, expected: &[u8]) -> Commo
         }
         pos += n;
     }
-    reader.complete().await?;
+    reader.complete().await.map_err(|_| Rejected {
+        stage: "complete",
+        delivered: pos,
+        reason: None,
+    })?;
     assert_eq!(pos, expected.len());
     let proxy = match reader {
         UnifiedReader::ReadThrough(r) => r.proxy_bytes(),
@@ -131,13 +153,14 @@ fn main() -> CommonResult<()> {
                         start.elapsed().as_micros(),
                         result.is_ok()
                     );
-                    if result.is_err() {
-                        println!("RT rejected");
+                    if let Err(e) = result {
+                        println!("RT rejected {} {} {:?}", e.stage, e.delivered, e.reason);
                     }
                     // Keep the SDK alive beyond the aggregation window and first RPC budget.
                     tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
                 } else {
-                    result?;
+                    result
+                        .map_err(|e| format!("{} failed after {} bytes", e.stage, e.delivered))?;
                 }
             }
             _ => return Err("unsupported action".into()),

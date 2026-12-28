@@ -36,12 +36,44 @@ def worker_bytes(port):
         text = reply.read().decode()
         # Match WorkerMetrics::read_bytes, not client/UFS/process counters.
         names = re.findall(r"^# HELP (\w+) worker read total bytes\s*$", text, re.M)
-        check(len(names) == 1, f"missing Worker counter: {names}")
+        check(len(names) == 1, f"BLOCKED: missing Worker counter: {names}")
         values = re.findall(rf"^{names[0]}(?:\{{.*?\}})?\s+([\d.e+]+)", text, re.M)
-        check(len(values) == 1, f"expected a single Worker byte counter, got {values}")
+        check(len(values) == 1, f"BLOCKED: expected a single Worker byte counter, got {values}")
         return int(float(values[0]))
     finally:
         conn.close()
+
+
+def hot_volume(before, after, size):
+    check(after >= before, "BLOCKED: Worker counter reset")
+    delta = after - before
+    check(delta <= size, f"read amplification: {delta} bytes for {size}")
+    check(delta == size, f"incomplete Worker read: {delta} bytes for {size}")
+    return delta
+
+
+def rejection(cause, result, events, obj):
+    if cause == "identity":
+        check(result == ["rejected", "open", "0", "None"] and not events,
+              f"expected rejection before source access: {result}")
+        return
+    check(result[:3] == ["rejected", "read", "0"] and len(result) == 4,
+          f"expected rejection before delivering data: {result}")
+    check(all(e["path"] == obj.path for e in events), "wrong source key")
+    heads = [e for e in events if e["method"] == "HEAD"]
+    gets = [e for e in events if e["method"] == "GET"]
+    check([e["actor"] for e in heads] == ["sdk", "worker"] and
+          all(e["code"] == 200 for e in heads) and heads[0]["tag"] == obj.tag,
+          "missing source checks")
+    if cause == "denied-get":
+        check(result[3] in ("Some(Denied)", "Some(SourceError)") and
+              heads[1]["tag"] == obj.tag and gets and
+              all(e["actor"] == "worker" and e["code"] == 403 and e["pinned"]
+                  and e["tag"] == obj.tag for e in gets), f"denial not exercised: {result}")
+    else:
+        check(cause == "changed" and not gets and result[3] == "Some(Denied)" and
+              [e["version"] for e in heads] == [1, 2] and heads[1]["tag"] != obj.tag,
+              f"expected version change rejection: {result}")
 
 
 class Acceptance(Trial):
@@ -67,6 +99,8 @@ class Acceptance(Trial):
         return response, delta
 
     def hot(self, path, size, expected):
+        self.unchanged(path, size, expected)
+        check(set(self.box.children) == {"master", "worker"}, "BLOCKED: concurrent reader")
         mark = len(self.source.events)
         before = worker_bytes(self.ports["metrics"])
         self.source.deny = True
@@ -75,11 +109,11 @@ class Acceptance(Trial):
         finally:
             self.source.deny = False
         events = self.source.events[mark:]
-        delta = worker_bytes(self.ports["metrics"]) - before
-        check(result == ["read", str(size), "0"] and delta >= size, f"false hit {result} {delta}")
+        delta = hot_volume(before, worker_bytes(self.ports["metrics"]), size)
+        check(result == ["read", str(size), "0"], f"false hit {result} {delta}")
         check(not any(e["method"] == "GET" for e in events), "hot read touched source data")
         self.unchanged(path, size, expected)
-        self.report(path, phase="hot", worker_bytes=delta, heads=len(events), gets=0)
+        self.report(path, phase="hot", worker_bytes=delta, heads=sum(e["method"] == "HEAD" for e in events), gets=0)
 
     def boundary(self, size):
         path = f"/root/size-{size}"
@@ -156,15 +190,11 @@ class Acceptance(Trial):
                 check(result == ["read", str(size), "0"], "expected direct bypass")
                 single(events, "sdk", self.expected[path][0])
             else:
-                check(result == ["rejected"], f"unexpected success {cause}")
-                if cause == "denied-get":
-                    check(gets and all(e["code"] == 403 for e in gets), "denial not exercised")
-                else:
-                    check(not gets, "unauthorized or mixed data")
-                    if cause == "changed":
-                        check([e["version"] for e in events] == [1, 2], "no version transition")
+                rejection(cause, result, events, self.expected[path][0])
             self.absent(path)
             self.report(path, outcome=result, gets=len(gets))
+            if cause == "identity":
+                self.boundary(size)
 
     def controls(self):
         for batch in (False, True):

@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from bootstrap import Trial
 from origin import Object, Origin, single
-from reads import Acceptance
+from reads import Acceptance, hot_volume, rejection
 from runner import Sandbox, wait_for
 
 
@@ -28,6 +28,29 @@ class Isolation(unittest.TestCase):
             child = box.start("client", [sys.executable, "-c", "import time; time.sleep(30)"])
             wait_for(lambda: False, 0.05, "expired")
         self.assertIsNotNone(child.poll())
+
+    def test_hot_volume(self):
+        self.assertEqual(hot_volume(17, 27, 10), 10)
+        for count in (16, 17, 26, 37):
+            with self.assertRaises(AssertionError):
+                hot_volume(17, count, 10)
+
+    def test_rejection_requires_matching_evidence(self):
+        obj = Object.make("/bucket/a", 42)
+        head = dict(method="HEAD", path=obj.path, tag=obj.tag, version=1, code=200, actor="sdk")
+        heads = [head, dict(head, actor="worker")]
+        denied = dict(heads[1], method="GET", code=403, pinned=True)
+        result = ["rejected", "read", "0", "Some(Denied)"]
+        rejection("denied-get", result, heads + [denied], obj)
+        rejection("changed", result, [head, dict(heads[1], tag="other", version=2)], obj)
+        for stage, count, reason in (("open", "0", "None"), ("read", "1", "Some(Denied)"),
+                                     ("read", "0", "Some(Unavailable)"), ("complete", "0", "None")):
+            with self.assertRaises(AssertionError):
+                rejection("denied-get", ["rejected", stage, count, reason], heads + [denied], obj)
+        with self.assertRaises(AssertionError):
+            rejection("identity", ["rejected", "open", "0", "None"], [head], obj)
+        with self.assertRaises(AssertionError):
+            rejection("changed", result, heads, obj)
 
     def test_first_window(self):
         trial = Acceptance.__new__(Acceptance)
