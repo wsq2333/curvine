@@ -45,3 +45,7 @@ opendal-webhdfs = ["opendal", "curvine-ufs-opendal/opendal-webhdfs"]
 opendal-hdfs-native = ["opendal", "curvine-ufs-opendal/opendal-hdfs-native"]
 cosn = ["dep:curvine-ufs-cosn", "curvine-ufs-cosn/cosn"]
 oss-hdfs = ["dep:curvine-ufs-oss-hdfs", "curvine-ufs-oss-hdfs/oss-hdfs"]
+
+[[example]]
+name = "rt_probe"
+required-features = ["read-through-poc"]
