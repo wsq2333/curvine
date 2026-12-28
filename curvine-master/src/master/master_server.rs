@@ -284,6 +284,19 @@ impl Master {
             Some(rpc_server) => rpc_server,
             None => return err_box!("master rpc server is not initialized"),
         };
+        #[cfg(feature = "read-through-poc")]
+        let poc = rpc_server
+            .service()
+            .conf
+            .read_through_poc
+            .clone()
+            .map(|cfg| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rpc_server.add_shutdown_hook(move || {
+                    let _ = tx.send(());
+                });
+                (cfg, rpc_server.service().fs.clone(), rx)
+            });
         // The embedded transfer service owns background loops (leadership
         // supervisor, snapshot refresh). Tie their lifetime to the RPC server so
         // a stopped server does not leak them in a host that stays alive.
@@ -309,6 +322,12 @@ impl Master {
         // reload mount info
         self.mount_manager.restore_best_effort();
 
+        #[cfg(feature = "read-through-poc")]
+        if let Some((cfg, fs, stop)) = poc {
+            if let Err(e) = super::read_through::service::listen(&cfg, fs, stop).await {
+                warn!("read-through disabled: {}", e);
+            }
+        }
         // step5: Start the embedded transfer service. The metadata refresh loop
         // runs immediately; the scheduler is started by the supervisor only
         // while this master serves writes (leader with its term applied).

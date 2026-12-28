@@ -36,7 +36,6 @@ enum TrialState {
 
 const STAGE_WRITER_LIMIT: usize = 1_024;
 // A 30 s trial can admit 30k distinct requests without retaining their paths.
-#[cfg(test)]
 const REPLAY_LIMIT: usize = 32_768;
 
 struct StageWriter {
@@ -147,7 +146,32 @@ impl MasterFilesystem {
     ) -> FsResult<()> {
         self.install_fill_trial(mount, generation, ttl, TrialState::Running)
     }
-    #[cfg(test)]
+    pub(crate) fn start_poc(
+        &self,
+        cfg: &curvine_config::read_through::PocConfig,
+        ttl: Duration,
+    ) -> FsResult<EligibleMount> {
+        let info = self
+            .fs_dir
+            .read()
+            .get_mount_point(cfg.mount_id)?
+            .ok_or_else(stale)?;
+        let mount = cfg.resolve(&info, &self.conf).map_err(|_| stale())?;
+        self.install_fill_trial(mount.clone(), 1, ttl, TrialState::Running)?;
+        Ok(mount)
+    }
+
+    pub(crate) fn poc_generation(&self, mount: &EligibleMount) -> FsResult<u64> {
+        let mut d = self.fs_dir.write();
+        Self::check_fill_mount(&d, mount)?;
+        let epoch = self.fill_epoch(&d)?;
+        let t = d.trial()?;
+        if epoch != t.attempts.epoch || t.mount.fingerprint() != mount.fingerprint() {
+            return Err(stale());
+        }
+        Ok(t.attempts.generation())
+    }
+
     fn install_fill_trial(
         &self,
         mount: EligibleMount,
@@ -170,6 +194,15 @@ impl MasterFilesystem {
             return Err(stale());
         }
         let inp = raw(&d, &staging)?;
+        // A restarted endpoint cannot certify an old writer's exit. Only
+        // explicit recovery may reconcile its disk and journal inventory.
+        if state == TrialState::Running
+            && inp
+                .get_last_inode()
+                .is_some_and(|n| n.is_dir() && !n.children().is_empty())
+        {
+            return Err(stale());
+        }
         let root_id = match inp.get_last_inode() {
             Some(n) if n.is_stage_root() => Some(n.id()),
             Some(_) => return Err(stale()),
@@ -181,6 +214,7 @@ impl MasterFilesystem {
             staging,
             root_id,
             state,
+            #[cfg(test)]
             fail_location_write: false,
             deletion: None,
             ttl_ms: i64::try_from(ttl.as_millis()).map_err(|_| stale())?,

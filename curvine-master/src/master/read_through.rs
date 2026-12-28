@@ -211,3 +211,6 @@ mod tests {
         assert!(book.issue(start + ttl, "client", &req, 1, "s").is_ok());
     }
 }
+
+#[cfg(feature = "read-through-poc")]
+pub(crate) mod service;

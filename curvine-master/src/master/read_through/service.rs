@@ -1,0 +1,485 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Leader-local coordinator for the single-writer read-through experiment.
+//! The connection decides the role. No worker or client can construct an Attempt.
+use super::{
+    attempt::Attempt,
+    authority::{serving_term, ReadView},
+    Grants,
+};
+use crate::master::fs::{
+    cache_publish::{Publication, Receipt},
+    MasterFilesystem,
+};
+use curvine_client_core::block::read_through_control::{IDLE, LIFE};
+use curvine_config::read_through::{EligibleMount, PocConfig};
+use curvine_error::FsError;
+use curvine_fs_api::RpcCode;
+use curvine_model::ProtoUtils;
+use curvine_proto::{
+    AcquireReadThroughRequest as Request, AcquireReadThroughResponse as Reply, ExtendedBlockProto,
+    ReadThroughMiss, ReadThroughOutcome as Why, RtControl, RtOp, RtPublication as Pub, RtReceipt,
+    RtResponse, READ_THROUGH_PROTOCOL,
+};
+use curvine_rpc::{
+    handler::{Frame, RpcFrame},
+    message::{MessageBuilder, RequestStatus},
+    read_through_auth::{Key, Pair},
+};
+use parking_lot::Mutex;
+use std::{collections::HashMap, io, sync::Arc, time::Instant};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time::timeout,
+};
+
+type Result<T> = std::result::Result<T, Why>;
+const DOMAIN: &str = "dedicated-read-through";
+const MAX: usize = 4096;
+
+struct Prepared {
+    attempt: Attempt,
+    ticket: String,
+    inode: i64,
+    block: ExtendedBlockProto,
+    until: Instant,
+    receipt: Option<RtReceipt>,
+}
+
+struct Done {
+    until: Instant,
+    id: String,
+    session: String,
+    inode: i64,
+    path: String,
+    receipt: Option<RtReceipt>,
+    result: Pub,
+}
+
+pub(crate) struct Control {
+    fs: MasterFilesystem,
+    mount: EligibleMount,
+    worker: u32,
+    session: String,
+    grants: Grants,
+    active: Option<Prepared>,
+    done: HashMap<String, Done>,
+}
+impl Control {
+    pub(crate) fn new(fs: MasterFilesystem, mount: EligibleMount, worker: u32) -> Self {
+        Self {
+            fs,
+            mount,
+            worker,
+            session: String::new(),
+            grants: Grants::new(MAX, LIFE).unwrap(),
+            active: None,
+            done: HashMap::new(),
+        }
+    }
+
+    fn scope(&self) -> Result<ReadThroughMiss> {
+        let term = serving_term(&self.fs.master_monitor).ok_or(Why::RtStale)?;
+        let generation = self
+            .fs
+            .poc_generation(&self.mount)
+            .map_err(|_| Why::RtStale)?;
+        Ok(ReadThroughMiss {
+            term,
+            generation,
+            block_size: self.mount.block_size(),
+            mount_id: self.mount.info().mount_id,
+            fingerprint: self.mount.fingerprint().into(),
+        })
+    }
+
+    fn online(&self, s: &str) -> bool {
+        !s.is_empty()
+            && self
+                .fs
+                .worker_manager
+                .read()
+                .get_worker(self.worker)
+                .is_some_and(|w| w.is_live() && w.worker_session_id == s)
+    }
+
+    fn read_view<'a>(
+        &self,
+        req: &'a Request,
+        mount: &'a EligibleMount,
+        session: &'a str,
+    ) -> Result<ReadView<'a>> {
+        let scope = self.scope()?;
+        if scope != req.miss {
+            return Err(Why::RtStale);
+        }
+        self.mount.source_path(&req.path).ok_or(Why::RtDenied)?;
+        let cached = match self.fs.file_status(&req.path) {
+            Ok(s) if s.is_complete && !s.is_dir => true,
+            Ok(_) => return Err(Why::RtBusy),
+            Err(FsError::FileNotFound(_)) => false,
+            Err(_) => return Err(Why::RtDenied),
+        };
+        Ok(ReadView {
+            serving_term: Some(scope.term),
+            generation: scope.generation,
+            mount,
+            principal: Some(DOMAIN),
+            target: &req.path,
+            version: &req.version,
+            length: req.length,
+            cached,
+            worker: self.worker,
+            session,
+        })
+    }
+
+    pub(crate) fn acquire(&mut self, r: &Request) -> Result<Reply> {
+        if !self.online(&self.session) {
+            return Err(Why::RtBusy);
+        }
+        let m = self.mount.clone();
+        let session = self.session.clone();
+        let v = self.read_view(r, &m, &session)?;
+        Ok(v.acquire(&mut self.grants, Instant::now(), r))
+    }
+
+    fn claim(&mut self, ticket: &str) -> Result<RtResponse> {
+        let req = self
+            .grants
+            .entries
+            .get(ticket)
+            .ok_or(Why::RtStale)?
+            .request
+            .clone();
+        let m = self.mount.clone();
+        let session = self.session.clone();
+        let v = self.read_view(&req, &m, &session)?;
+        v.claim(&mut self.grants, Instant::now(), ticket)?;
+        let mut reply = ok();
+        reply.request = Some(req);
+        Ok(reply)
+    }
+
+    fn prepare(&mut self, q: &RtControl) -> Result<RtResponse> {
+        let now = Instant::now();
+        self.grants.expire(now);
+        self.done.retain(|_, v| v.until > now);
+        let e = self.grants.entries.get(&q.ticket).ok_or(Why::RtStale)?;
+        if !e.claimed
+            || e.finished
+            || e.grant.session != q.session
+            || Some(&e.request) != q.verified.as_ref()
+            || self.done.contains_key(&q.ticket)
+        {
+            return Err(Why::RtStale);
+        }
+        let until = self
+            .grants
+            .expiry
+            .iter()
+            .find(|(_, t)| t == &q.ticket)
+            .ok_or(Why::RtStale)?
+            .0;
+        if let Some(a) = &self.active {
+            if a.ticket != q.ticket {
+                return Err(Why::RtBusy);
+            }
+            self.fs.fill_phase(&a.attempt).map_err(|_| Why::RtStale)?;
+        } else {
+            if self.done.len() >= MAX {
+                return Err(Why::RtBusy);
+            }
+            let view = self.read_view(&e.request, &self.mount, &self.session)?;
+            let a = self
+                .fs
+                .claim_fill(&view, &e.request)
+                .map_err(|_| Why::RtBusy)?;
+            let allocated = self
+                .fs
+                .begin_stage(&a)
+                .and_then(|id| self.fs.allocate_stage_block(&a).map(|b| (id, b)));
+            let (inode, located) = match allocated {
+                Ok((id, b))
+                    if b.locs.len() == 1 && b.locs[0].worker_id == self.worker && !b.has_spdk =>
+                {
+                    (id, b)
+                }
+                _ => {
+                    let _ = self.fs.abort_stage(&a);
+                    return Err(Why::RtBusy);
+                }
+            };
+            self.active = Some(Prepared {
+                attempt: a,
+                ticket: q.ticket.clone(),
+                inode,
+                block: ProtoUtils::extend_block_to_pb(located.block),
+                until,
+                receipt: None,
+            });
+        }
+        let a = self.active.as_ref().ok_or(Why::RtStale)?;
+        let mut reply = ok();
+        reply.block = Some(a.block.clone());
+        reply.attempt = Some(a.attempt.id().into());
+        reply.remaining_ms = Some(
+            a.until
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64,
+        );
+        Ok(reply)
+    }
+
+    fn complete(&mut self, op: RtOp, q: &RtControl) -> Result<RtResponse> {
+        if let Some(done) = self.done.get(&q.ticket) {
+            if done.id != q.attempt
+                || done.session != q.session
+                || (op == RtOp::RtCommit && done.receipt != q.receipt)
+            {
+                return Err(Why::RtStale);
+            }
+            if done.result == Pub::RtPublished
+                && !self
+                    .fs
+                    .file_status(&done.path)
+                    .is_ok_and(|s| s.id == done.inode && s.is_complete)
+            {
+                return Err(Why::RtStale);
+            }
+            return Ok(publication(done.result));
+        }
+        let a = self
+            .active
+            .as_mut()
+            .filter(|a| {
+                a.ticket == q.ticket
+                    && a.attempt.id() == q.attempt
+                    && a.attempt.session == q.session
+            })
+            .ok_or(Why::RtStale)?;
+        let result = if op == RtOp::RtAbort {
+            if a.receipt.is_some() {
+                return Err(Why::RtStale);
+            }
+            // Abort certifies that the blocking writer has joined. An expired
+            // attempt can already be invalidated by a concurrent Free.
+            self.fs.abort_stage(&a.attempt).map_err(|_| Why::RtStale)?;
+            Pub::RtStaleResult
+        } else {
+            if op == RtOp::RtCommit {
+                let r = q.receipt.as_ref().ok_or(Why::RtInvalid)?;
+                if let Some(old) = &a.receipt {
+                    if old != r {
+                        return Err(Why::RtInvalid);
+                    }
+                } else {
+                    if Instant::now() >= a.until
+                        || curvine_proto::StorageTypeProto::from_i32(r.storage).is_none()
+                    {
+                        return Err(Why::RtStale);
+                    }
+                    self.fs
+                        .seal_stage(
+                            &a.attempt,
+                            Receipt {
+                                block: r.block,
+                                worker: self.worker,
+                                session: q.session.clone(),
+                                storage: r.storage.into(),
+                                offset: r.offset,
+                                contiguous: r.contiguous,
+                                eof: r.eof,
+                                closed: r.closed,
+                                etag: r.etag.clone(),
+                                ufs_mtime: r.mtime,
+                            },
+                        )
+                        .map_err(|_| Why::RtStale)?;
+                    a.receipt = Some(r.clone());
+                }
+            }
+            if a.receipt.is_none() {
+                return Ok(publication(Pub::RtUnknown));
+            }
+            match self.fs.publish_stage(&a.attempt) {
+                Ok(Publication::Published | Publication::AlreadyPublished) => Pub::RtPublished,
+                Ok(Publication::Conflict) => Pub::RtConflict,
+                Ok(Publication::Stale) => Pub::RtStaleResult,
+                _ => return Ok(publication(Pub::RtUnknown)),
+            }
+        };
+        let a = self.active.take().unwrap();
+        self.done.insert(
+            a.ticket,
+            Done {
+                until: a.until,
+                id: a.attempt.id().to_owned(),
+                session: q.session.clone(),
+                inode: a.inode,
+                path: a.attempt.object().target().to_owned(),
+                receipt: a.receipt,
+                result,
+            },
+        );
+        Ok(publication(result))
+    }
+
+    pub(crate) fn dispatch(&mut self, role: Pair, q: &RtControl) -> Result<RtResponse> {
+        use RtOp::*;
+        let op = RtOp::from_i32(q.op).ok_or(Why::RtInvalid)?;
+        if q.protocol != READ_THROUGH_PROTOCOL || q.worker != self.worker {
+            return Err(Why::RtDenied);
+        }
+        if op == RtSnapshot && role == Pair::ClientMaster {
+            let mut r = ok();
+            r.scope = Some(self.scope()?);
+            return Ok(r);
+        }
+        if role != Pair::WorkerMaster || !self.online(&q.session) {
+            return Err(Why::RtDenied);
+        }
+        if op == RtRegister {
+            let mut r = ok();
+            r.scope = Some(self.scope()?);
+            self.session.clone_from(&q.session);
+            return Ok(r);
+        }
+        if q.session != self.session {
+            return Err(Why::RtStale);
+        }
+        match op {
+            RtClaim => self.claim(&q.ticket),
+            RtPrepare => self.prepare(q),
+            RtCommit | RtStatus | RtAbort => self.complete(op, q),
+            RtFinish => {
+                if !self
+                    .grants
+                    .entries
+                    .get(&q.ticket)
+                    .is_some_and(|e| e.grant.session == q.session && e.claimed)
+                {
+                    return Err(Why::RtStale);
+                }
+                self.grants.finish(&q.ticket);
+                Ok(ok())
+            }
+            _ => Err(Why::RtDenied),
+        }
+    }
+}
+
+fn ok() -> RtResponse {
+    RtResponse {
+        outcome: Why::RtAccepted as i32,
+        ..Default::default()
+    }
+}
+fn publication(p: Pub) -> RtResponse {
+    RtResponse {
+        publication: Some(p as i32),
+        ..ok()
+    }
+}
+
+async fn handle(socket: TcpStream, keys: Arc<[Key; 2]>, state: Arc<Mutex<Control>>) -> Option<()> {
+    let (socket, role) = Key::accept(socket, keys.as_ref(), &[]).await.ok()?;
+    let mut frame = RpcFrame::with_client(socket, 64 << 10);
+    let msg = frame.receive().await.ok()?;
+    if msg.request_status() != RequestStatus::Rpc || msg.data_len() != 0 || msg.header_len() > 65536
+    {
+        return None;
+    }
+    let answer = match RpcCode::from(msg.code()) {
+        RpcCode::AcquireReadThrough if role == Pair::ClientMaster => {
+            let r = msg.parse_header::<Request>().ok()?;
+            let reply = tokio::task::spawn_blocking(move || {
+                state.try_lock().ok_or(Why::RtBusy)?.acquire(&r)
+            })
+            .await
+            .ok()?
+            .unwrap_or_else(|why| Reply {
+                outcome: why as i32,
+                grant: None,
+            });
+            MessageBuilder::success_with_header(&msg, reply).build()
+        }
+        RpcCode::ReadThroughControl => {
+            let q = msg.parse_header::<RtControl>().ok()?;
+            let reply = tokio::task::spawn_blocking(move || state.lock().dispatch(role, &q))
+                .await
+                .ok()?
+                .unwrap_or_else(|why| RtResponse {
+                    outcome: why as i32,
+                    ..Default::default()
+                });
+            MessageBuilder::success_with_header(&msg, reply).build()
+        }
+        _ => return None,
+    };
+    frame.send(answer).await.ok()?;
+    Some(())
+}
+
+pub(crate) async fn listen(
+    cfg: &PocConfig,
+    fs: MasterFilesystem,
+    stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    cfg.check().map_err(|_| invalid())?;
+    let mount = fs.start_poc(cfg, LIFE).map_err(|_| invalid())?;
+    run(cfg, Control::new(fs, mount, cfg.worker_id), stop).await
+}
+
+pub(crate) async fn run(
+    cfg: &PocConfig,
+    state: Control,
+    mut stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(cfg.master_addr).await?;
+    let keys = Arc::new([
+        Key::load(&cfg.key_dir, Pair::ClientMaster)?,
+        Key::load(&cfg.key_dir, Pair::WorkerMaster)?,
+    ]);
+    let fs = state.fs.clone();
+    let state = Arc::new(Mutex::new(state));
+    tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut tick = tokio::time::interval(IDLE);
+        let mut cursor = None;
+        loop {
+            tokio::select! {
+            biased;
+            _=&mut stop=>break,
+            _=tasks.join_next(),if !tasks.is_empty()=>{},
+            _=tick.tick()=>{
+            let copy=fs.clone();
+            let next=cursor.take();
+            if let Ok(Ok(result))=tokio::task::spawn_blocking(move||copy.sweep_stages(next,32)).await{
+            cursor=result.next;
+            }
+            },
+            io=listener.accept(),if tasks.len()<64=>{
+            let Ok((sock,_))=io else{break};
+            let (s,k)=(state.clone(),keys.clone());
+            tasks.spawn(async move{let _=timeout(IDLE,handle(sock,k,s)).await;});
+            }
+            }
+        }
+    });
+    Ok(())
+}

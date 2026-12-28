@@ -2247,3 +2247,55 @@ fn read_through_disk_multiblock_miss_does_not_allocate() {
     assert_eq!(balance(&fs), 0);
     assert!(fs.fs_dir.read().fills.as_ref().unwrap().current.is_none());
 }
+
+#[test]
+fn read_through_control_claim_prepare_fence_and_abort() {
+    use crate::master::read_through::service::Control;
+    use curvine_proto::{ReadThroughOutcome as Why, RtControl, RtOp::*, READ_THROUGH_PROTOCOL};
+    use curvine_rpc::read_through_auth::Pair::{ClientMaster, WorkerMaster};
+    let (fs, mount) = setup();
+    worker(&fs);
+    let (_, req) = read_request(&fs, &mount, 41, 42, 1, "s");
+    let mut c = Control::new(fs.clone(), mount, 1);
+    let mut q = RtControl {
+        op: RtRegister as i32,
+        protocol: READ_THROUGH_PROTOCOL,
+        worker: 1,
+        session: "s".into(),
+        ..Default::default()
+    };
+    assert_eq!(c.dispatch(ClientMaster, &q), Err(Why::RtDenied));
+    c.dispatch(WorkerMaster, &q).unwrap();
+    let grant = c.acquire(&req).unwrap().grant.unwrap();
+    assert_eq!(c.acquire(&req).unwrap().grant, Some(grant.clone()));
+    let mut other = req.clone();
+    other.request_id += 1;
+    assert_eq!(c.acquire(&other).unwrap().outcome(), Why::RtBusy);
+    q.op = RtClaim as i32;
+    q.ticket = grant.ticket;
+    assert!(c.dispatch(ClientMaster, &q).is_err());
+    let reply = c.dispatch(WorkerMaster, &q).unwrap();
+    assert_eq!(reply.request, Some(req.clone()));
+    assert!(c.dispatch(WorkerMaster, &q).is_err());
+    q.op = RtPrepare as i32;
+    q.verified = Some(other);
+    assert!(c.dispatch(WorkerMaster, &q).is_err());
+    q.verified = Some(req.clone());
+    let prepared = c.dispatch(WorkerMaster, &q).unwrap();
+    let replay = c.dispatch(WorkerMaster, &q).unwrap();
+    assert_eq!(prepared.block, replay.block);
+    assert_eq!(prepared.attempt, replay.attempt);
+    assert!(!fs.exists(&req.path).unwrap());
+    q.attempt = prepared.attempt.unwrap();
+    q.op = RtAbort as i32;
+    q.session = "old".into();
+    assert!(c.dispatch(WorkerMaster, &q).is_err());
+    q.session = "s".into();
+    assert!(c.dispatch(WorkerMaster, &q).is_ok());
+    assert!(c.dispatch(WorkerMaster, &q).is_ok());
+    q.op = RtPrepare as i32;
+    assert!(c.dispatch(WorkerMaster, &q).is_err());
+    q.op = RtFinish as i32;
+    c.dispatch(WorkerMaster, &q).unwrap();
+    assert!(!fs.exists(&req.path).unwrap());
+}
