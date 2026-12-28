@@ -60,6 +60,15 @@ fn claim(fs: &MasterFilesystem, mount: &EligibleMount, id: u64) -> Attempt {
     claim_size(fs, mount, id, 42)
 }
 fn claim_size(fs: &MasterFilesystem, mount: &EligibleMount, id: u64, len: i64) -> Attempt {
+    claim_in_session(fs, mount, id, len, "s")
+}
+fn claim_in_session(
+    fs: &MasterFilesystem,
+    mount: &EligibleMount,
+    id: u64,
+    len: i64,
+    session: &str,
+) -> Attempt {
     let generation = fs.fill_generation().unwrap();
     let term = fs.master_monitor.term();
     let v = ReadView {
@@ -72,7 +81,7 @@ fn claim_size(fs: &MasterFilesystem, mount: &EligibleMount, id: u64, len: i64) -
         length: len,
         cached: false,
         worker: 1,
-        session: "s",
+        session,
     };
     let req = AcquireReadThroughRequest {
         request_id: id,
@@ -1905,6 +1914,148 @@ fn read_through_dispatched_delete_cannot_cross_worker_sessions() {
     assert!(fs.sweep_at(None, 1, i64::MAX).is_err());
     assert!(fs.fill_generation().is_err());
     assert_eq!(balance(&fs), m.block_size());
+}
+
+#[test]
+fn read_through_publication_cannot_reuse_a_delete_from_another_session() {
+    let (mut log, fs, m) = logged();
+    worker(&fs);
+    let a = claim(&fs, &m, 1);
+    let old = allocate(&fs, &a);
+    drop(a);
+    log.dispatch(&fs, old.block);
+    fs.worker_manager
+        .write()
+        .worker_map
+        .workers
+        .get_mut(&1)
+        .unwrap()
+        .worker_session_id = "next".into();
+    // Claim in the new session so the live-writer check passes. Do not
+    // sweep first: publish must independently notice the old delete.
+    let b = claim_in_session(&fs, &m, 2, 42, "next");
+    let new = allocate(&fs, &b);
+    fs.seal_stage(&b, new).unwrap();
+    log.apply(&fs);
+    let before = balance(&fs);
+    assert_eq!(fs.publish_stage(&b).unwrap(), Publication::Unknown);
+    assert!(!fs.exists(b.object.target()).unwrap());
+    assert!(fs.fill_generation().is_err());
+    assert_eq!(balance(&fs), before);
+    let d = fs.fs_dir.read();
+    assert!(d.take_entries().is_empty());
+    let pending = d.fills.as_ref().unwrap().deletion.as_ref().unwrap();
+    assert!(pending.dispatched);
+    assert_eq!(pending.replica, Some((old.block, 1, "s".into())));
+    assert!(fs
+        .worker_manager
+        .read()
+        .block_map
+        .deletion_pending(1, old.block));
+}
+
+#[test]
+fn read_through_publication_survives_restart_with_an_older_delete_pending() {
+    let (mut source, fs, m) = logged();
+    worker(&fs);
+    let mut disk = VfsDataset::from_conf("restart-delete", &disk_conf(&source.dir)).unwrap();
+    let mut seal = |attempt: &Attempt| {
+        let mut receipt = allocate(&fs, attempt);
+        let mut block = fs.allocate_stage_block(attempt).unwrap().block;
+        block.len = receipt.contiguous;
+        receipt.storage = write_disk(&mut disk, &block);
+        fs.seal_stage(attempt, receipt).unwrap();
+        block
+    };
+    let a = claim_size(&fs, &m, 1, MIB);
+    let old = seal(&a);
+    drop(a);
+    source.dispatch(&fs, old.id);
+    let b = claim_size(&fs, &m, 2, 16 * MIB);
+    let new = seal(&b);
+    assert_ne!(old.id, new.id);
+    assert_eq!(balance(&fs), 17 * MIB);
+    assert_eq!(fs.publish_stage(&b).unwrap(), Publication::Unknown);
+    source.apply(&fs);
+    // Crash after the rename commits, before either acknowledgement.
+    let target = b.object.target().to_owned();
+    let inode = raw(&fs.fs_dir.read(), &target)
+        .unwrap()
+        .get_last_inode()
+        .unwrap()
+        .id();
+    drop(b);
+    let fresh = fresh_log();
+    let mut rec = fs
+        .retire_fill_trial(1, "s")
+        .unwrap()
+        .recover_fill_trial(fresh.js(), &source.js().journal_loader())
+        .unwrap();
+    worker(&rec.fs);
+    assert_eq!(
+        rec.reconcile(&disk, i64::MAX).unwrap(),
+        Publication::Unknown
+    );
+    assert!(rec.fs.fill_generation().is_err());
+    let pending = |id| {
+        fresh
+            .js()
+            .fs()
+            .worker_manager
+            .read()
+            .block_map
+            .deletion_pending(1, id)
+    };
+    assert!(pending(old.id));
+    assert!(!pending(new.id));
+    disk.remove_block(&old).unwrap();
+    assert!(disk.get_block(old.id).is_none());
+    report_stage(&rec.fs, old.id, false, BlockReportStatus::Deleted);
+    let settled = balance(&rec.fs);
+    report_stage(&rec.fs, old.id, false, BlockReportStatus::Deleted);
+    assert_eq!(balance(&rec.fs), settled);
+    for _ in 0..2 {
+        assert_eq!(
+            rec.reconcile(&disk, i64::MAX).unwrap(),
+            Publication::Published
+        );
+        assert!(!pending(old.id) && !pending(new.id));
+        assert_eq!(balance(&rec.fs), 0);
+    }
+    let d = rec.fs.fs_dir.read();
+    let trial = d.fills.as_ref().unwrap();
+    assert!(trial.deletion.is_none());
+    assert_eq!(
+        raw(&d, &trial.staging)
+            .unwrap()
+            .get_last_inode()
+            .unwrap()
+            .as_dir_ref()
+            .unwrap()
+            .children_len(),
+        0
+    );
+    let path = raw(&d, &target).unwrap();
+    let n = path.get_last_inode().unwrap();
+    assert_eq!(n.id(), inode);
+    let file = n.as_file_ref().unwrap();
+    assert_eq!(file.block_ids(), [new.id]);
+    assert_eq!(d.get_worker_block_ids(1).unwrap(), vec![new.id]);
+    let meta = disk.get_readable_block(new.id).unwrap();
+    assert!(meta.is_final());
+    let locations = d.get_locations(&file.blocks[0]).unwrap();
+    assert_eq!(locations.len(), 1);
+    assert_eq!(locations[0].worker_id, 1);
+    assert_eq!(locations[0].storage_type, meta.storage_type());
+    assert!(d.take_entries().is_empty());
+    drop(path);
+    drop(d);
+    let (_, dir) = disk.layout_for(meta).unwrap();
+    assert_eq!(
+        std::fs::read(FileLayout::block_path(&dir, meta).unwrap()).unwrap(),
+        vec![13; 16 * MIB as usize]
+    );
+    assert!(rec.fs.fill_generation().is_ok());
 }
 
 #[test]
