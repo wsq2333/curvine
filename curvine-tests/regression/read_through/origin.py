@@ -31,6 +31,8 @@ class Handler(BaseHTTPRequestHandler):
         actor = socket_owner(self.client_address, self.connection.getsockname(),
                              server.sandbox.children)
         head = self.command == "HEAD"
+        if head and actor.startswith("racer") and server.barrier:
+            server.barrier.wait(timeout=5)
         with server.lock:
             size = server.objects.get(path, 0)
             version = server.versions.get(path, 1)
@@ -78,6 +80,7 @@ class Origin(ThreadingHTTPServer):
         self.sandbox = sandbox
         self.objects = {}
         self.events = []
+        self.barrier = None
         self.lock = threading.Lock()
         self.deny = False
         self.versions = {}

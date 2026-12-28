@@ -186,8 +186,9 @@ key_dir = {json.dumps(str(self.box.path(role)))}
             result = self.call("read", path, size, True)
             if result == ["read", str(size), str(size)]:
                 check(time.monotonic() - start < 8, "registration window exceeded")
-                print("READY", self.published(path, size), flush=True)
-                return
+                published = self.published(path, size)
+                print("READY", published, flush=True)
+                return path, size, published
             # The ordinary heartbeat may precede the first private registration.
             check(result == ["read", str(size), "0"], "partial proxy")
             print("registration pending, direct canary", i, flush=True)

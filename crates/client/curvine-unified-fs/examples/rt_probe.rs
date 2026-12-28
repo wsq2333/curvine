@@ -125,7 +125,24 @@ fn main() -> CommonResult<()> {
                     );
                 }
             },
-            "read" => Box::pin(read(&client, &path, args[4].parse()?)).await?,
+            "read" | "observe" => {
+                let start = std::time::Instant::now();
+                let result = Box::pin(read(&client, &path, args[4].parse()?)).await;
+                if action == "observe" {
+                    eprintln!(
+                        "probe open-through-complete us={} ok={}",
+                        start.elapsed().as_micros(),
+                        result.is_ok()
+                    );
+                    if result.is_err() {
+                        println!("RT rejected");
+                    }
+                    // Keep the SDK alive beyond the aggregation window and first RPC budget.
+                    tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
+                } else {
+                    result?;
+                }
+            }
             _ => return Err("unsupported action".into()),
         }
         Ok(())
