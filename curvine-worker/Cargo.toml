@@ -9,6 +9,7 @@ description = "Curvine worker block storage service."
 
 [features]
 default = []
+read-through-poc = []
 spdk = [
     "dep:curvine-storage-spdk",
     "curvine-storage-spdk/spdk",

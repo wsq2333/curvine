@@ -131,4 +131,6 @@ fn read_through_endpoints_share_a_worker_limit() {
     drop((first, second));
     assert_eq!(w.load().bytes, 0);
 }
+#[cfg(feature = "read-through-poc")]
+pub mod cache_writer;
 pub mod stream;

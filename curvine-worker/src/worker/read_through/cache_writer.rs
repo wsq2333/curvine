@@ -1,0 +1,262 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Single-producer trial. Losing even one frame ends the fill.
+use bytes::Bytes;
+use curvine_error::{FsError, FsResult};
+use curvine_io::DataSlice;
+use curvine_proto::READ_THROUGH_MAX_FRAME;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+
+const SLOTS: usize = 4;
+const CAPACITY: usize = 4 << 20;
+
+pub struct FillBudget {
+    writer: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    peak: AtomicUsize,
+}
+
+impl Default for FillBudget {
+    fn default() -> Self {
+        Self {
+            writer: Arc::new(Semaphore::new(1)),
+            bytes: Arc::new(Semaphore::new(CAPACITY)),
+            peak: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl FillBudget {
+    pub fn peak_bytes(&self) -> usize {
+        self.peak.load(Ordering::Relaxed)
+    }
+
+    pub fn in_use(&self) -> usize {
+        CAPACITY - self.bytes.available_permits()
+    }
+
+    pub fn try_start(self: &Arc<Self>, length: i64) -> Option<(Producer, Fill)> {
+        if length <= 0 {
+            return None;
+        }
+        let writer = self.writer.clone().try_acquire_owned().ok()?;
+        let (tx, rx) = mpsc::channel(SLOTS);
+        Some((
+            Producer {
+                tx,
+                budget: self.clone(),
+            },
+            Fill {
+                rx: Some(rx),
+                length,
+                _writer: writer,
+            },
+        ))
+    }
+}
+
+struct Chunk {
+    offset: i64,
+    data: Bytes,
+    eof: bool,
+    _bytes: OwnedSemaphorePermit,
+}
+
+pub struct Producer {
+    tx: mpsc::Sender<Chunk>,
+    budget: Arc<FillBudget>,
+}
+
+pub struct Pending {
+    slot: mpsc::OwnedPermit<Chunk>,
+    budget: Arc<FillBudget>,
+    chunk: Chunk,
+}
+
+impl Producer {
+    // Take ownership: failure or cancellation cannot leave a reusable producer.
+    pub fn prepare(self, offset: i64, data: &DataSlice, eof: bool) -> Option<Pending> {
+        if matches!(data, DataSlice::IOSlice(_))
+            || !(1..=READ_THROUGH_MAX_FRAME as usize).contains(&data.len())
+        {
+            return None;
+        }
+        let slot = self.tx.try_reserve_owned().ok()?;
+        let bytes = self
+            .budget
+            .bytes
+            .clone()
+            .try_acquire_many_owned(data.len() as u32)
+            .ok()?;
+        self.budget
+            .peak
+            .fetch_max(self.budget.in_use(), Ordering::Relaxed);
+        Some(Pending {
+            slot,
+            budget: self.budget,
+            chunk: Chunk {
+                offset,
+                data: Bytes::copy_from_slice(data.as_slice()),
+                eof,
+                _bytes: bytes,
+            },
+        })
+    }
+}
+
+impl Pending {
+    /// Only called after successful foreground delivery.
+    pub fn sent(self) -> Option<Producer> {
+        let terminal = self.chunk.eof;
+        let tx = self.slot.send(self.chunk);
+        (!terminal).then_some(Producer {
+            tx,
+            budget: self.budget,
+        })
+    }
+}
+
+pub struct Fill {
+    rx: Option<mpsc::Receiver<Chunk>>,
+    length: i64,
+    _writer: OwnedSemaphorePermit,
+}
+
+impl Fill {
+    /// Blocking writer only. Keep the bytes charged across the write callback.
+    pub fn drain(&mut self, mut write: impl FnMut(i64, &[u8]) -> FsResult<()>) -> FsResult<()> {
+        // Drop the queue on every exit, including a failed disk write.
+        let mut rx = self
+            .rx
+            .take()
+            .ok_or_else(|| FsError::invalid_argument("fill already consumed"))?;
+        let mut offset = 0i64;
+        while let Some(chunk) = rx.blocking_recv() {
+            let Some(end) = offset.checked_add(chunk.data.len() as i64) else {
+                break;
+            };
+            if chunk.offset != offset
+                || chunk.data.is_empty()
+                || end > self.length
+                || chunk.eof != (end == self.length)
+            {
+                break;
+            }
+            write(offset, &chunk.data)?;
+            if chunk.eof {
+                return Ok(());
+            }
+            offset = end;
+        }
+        Err(FsError::invalid_argument(
+            "incomplete or discontinuous fill",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(n: usize) -> DataSlice {
+        DataSlice::bytes(vec![1; n].into())
+    }
+
+    #[test]
+    fn terminal_uses_last_slot_and_close_is_not_eof() {
+        let b = Arc::new(FillBudget::default());
+        for n in [1, SLOTS] {
+            let (tx, mut rx) = b.try_start(n as i64).unwrap();
+            let mut tx = Some(tx);
+            for i in 0..n {
+                tx = tx
+                    .unwrap()
+                    .prepare(i as i64, &data(1), i + 1 == n)
+                    .unwrap()
+                    .sent();
+            }
+            assert!(tx.is_none());
+            let mut got = vec![];
+            rx.drain(|_, bytes| {
+                got.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(got, vec![1; n]);
+            assert_eq!(b.in_use(), 0);
+        }
+        for (offset, size, eof) in [
+            (0, 1, false),
+            (1, 1, true),
+            (0, 2, false),
+            (0, 3, true),
+            (0, 1, true),
+            (i64::MAX, 1, true),
+        ] {
+            let (tx, mut rx) = b.try_start(2).unwrap();
+            drop(tx.prepare(offset, &data(size), eof).unwrap().sent());
+            assert!(rx.drain(|_, _| Ok(())).is_err());
+            assert_eq!(b.in_use(), 0);
+        }
+        let (tx, mut rx) = b.try_start(2).unwrap();
+        let tx = tx.prepare(0, &data(1), false).unwrap().sent().unwrap();
+        drop(tx.prepare(0, &data(1), true).unwrap().sent());
+        assert!(rx.drain(|_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn full_or_cancelled_never_resumes() {
+        let b = Arc::new(FillBudget::default());
+        assert!(b.try_start(0).is_none());
+        for n in [0, 1, 1 << 20, (1 << 20) + 1] {
+            let (mut tx, mut rx) = b.try_start(5 * n as i64 + 1).unwrap();
+            assert!(b.try_start(1).is_none());
+            let frame = data(n);
+            if n == 0 || n > 1 << 20 {
+                assert!(tx.prepare(0, &frame, false).is_none());
+            } else {
+                for i in 0..SLOTS {
+                    tx = tx
+                        .prepare((i * n) as i64, &frame, false)
+                        .unwrap()
+                        .sent()
+                        .unwrap();
+                }
+                // Free a queue slot but keep the writer's current bytes charged.
+                let held = if n > 1 {
+                    rx.rx.as_mut().unwrap().try_recv().ok()
+                } else {
+                    None
+                };
+                assert!(tx.prepare((SLOTS * n) as i64, &data(1), false).is_none());
+                drop(held);
+            }
+            assert!(rx.drain(|_, _| Ok(())).is_err());
+            assert_eq!(b.in_use(), 0);
+        }
+        assert_eq!(b.peak_bytes(), CAPACITY);
+        let (tx, mut rx) = b.try_start(1).unwrap();
+        let pending = tx.prepare(0, &data(1), true).unwrap();
+        assert_eq!(b.in_use(), 1);
+        drop(pending);
+        assert_eq!(rx.rx.as_ref().unwrap().capacity(), SLOTS);
+        assert!(rx.drain(|_, _| panic!()).is_err());
+        assert_eq!(b.in_use(), 0);
+    }
+}
