@@ -110,6 +110,12 @@ pub(super) async fn write(
         etag,
         mtime,
     });
+    crate::fault_point! {
+        async,
+        name: "worker.read_through.before_commit",
+        description: "After disk close with the fill permit held, before the first Commit",
+        context: { "block_id" => meta.id(), "pid" => std::process::id() as i64 },
+    }
     let mut answer = peer.call(prepare.clone()).await;
     let mut status = prepare.clone();
     status.op = RtOp::RtStatus as i32;

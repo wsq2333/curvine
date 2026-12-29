@@ -201,6 +201,8 @@ impl MasterFilesystem {
                 .get_last_inode()
                 .is_some_and(|n| n.is_dir() && !n.children().is_empty())
         {
+            #[cfg(all(feature = "read-through-poc", feature = "fault-injection"))]
+            log::warn!("read-through startup blocked by nonempty staging directory");
             return Err(stale());
         }
         let root_id = match inp.get_last_inode() {
