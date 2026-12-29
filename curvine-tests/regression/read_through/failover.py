@@ -15,7 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from bootstrap import terminate
-from crash import evidence, fetch
+from crash import cut as kill_at_fault, evidence, fetch
 from multi_worker import Cluster, MASTERS, WORKERS
 from origin import Origin, single
 from runner import HOST, Sandbox, check, wait_for
@@ -116,11 +116,11 @@ class Failover(Cluster):
                  for term in re.findall(r"became leader at term (\d+)", self.logs(name))]
         return max(terms, default=(0, ""))
 
-    def arm(self, node, point, delay=10000):
+    def arm(self, node, point, delay=10000, rule_id="crash"):
         pid = self.box.children[node].pid
 
         def rule(body=None):
-            return json.loads(fetch(self.nodes[node]["web"], "/api/v1/debug/faults/rules/crash",
+            return json.loads(fetch(self.nodes[node]["web"], f"/api/v1/debug/faults/rules/{rule_id}",
                                     self.token, body))
 
         setup = {"point": point, "matcher": {"pid": pid}, "trigger": {"max_hits": 1},
@@ -275,8 +275,111 @@ class Failover(Cluster):
                             elapsed=time.monotonic() - start)
         check(self.leader() == identity and not self.sink.attempts, "election or Transfer attempt")
 
-    def check_paused(self, identity, path):
-        key = "/root/after-pause"
+    def mixed(self):
+        """R36: published, sealed, disk-open and awaiting AddBlock in one term."""
+        self.boot()
+        term, old = self.leader()
+        proc = self.box.children[old]
+        hot, sealed, writing, pending = ["/root/mixed-" + k for k in "abcd"]
+        a, seen = self.cold(hot, SIZE)
+        self.hit(hot, SIZE, a, seen)
+        order = sorted(self.ids, key=self.ids.get)
+        pos = order.index(a)
+        b, c, d = order[pos + 1:] + order[:pos]
+        for path in (sealed, writing, pending):
+            self.fresh(path, SIZE)
+
+        def reservations(node):
+            # Sampled gauges are diagnostic only. A missing series is not a refund.
+            text = fetch(self.nodes[node]["web"], "/metrics")
+            rows = re.findall(r'^(\w*scheduled_bytes)\{worker_addr="([^"]+)"\}\s+([\d.e+]+)$',
+                              text, re.M)
+            values = {addr: int(float(value)) for _, addr, value in rows}
+            return {w: values.get(f'{HOST}:{self.nodes[w]["rpc"]}') for w in WORKERS}
+
+        before = reservations(old)
+
+        def proxy(path, actor, hit):
+            mark = len(self.source.events)
+            result = self.call("read", path, SIZE, True)
+            check(result == ["read", str(SIZE), str(SIZE)], "not a full proxy read")
+            single(self.source.events[mark:], actor, self.expected[path][0])
+            return wait_for(hit, 3, "missed fault for " + path)
+
+        # Sealing holds the control lock. Keep B on its Worker until both
+        # C and D have been admitted. Only D can hit the new apply rule.
+        hold, window = 5, 16
+        close = self.arm(b, POINTS["close"], hold * 1000)
+        disk = self.arm(c, POINTS["disk"], window * 1000)
+        seal = self.arm(old, POINTS["seal"], window * 1000, "mixed-seal")
+        start = time.monotonic()
+        bb = proxy(sealed, b, close)
+        bc = proxy(writing, c, disk)
+        add = self.arm(old, POINTS["apply"], window * 1000)
+        bd = proxy(pending, d, add)
+        check(time.monotonic() - start < hold, "B may have committed before D")
+        check(wait_for(seal, hold + 2, "seal missed") == bb, "wrong sealed block")
+        blocks = {a: int(seen[2]), b: bb, c: bc, d: bd}
+        check(len(set(blocks.values())) == 4, "shared block")
+        check(self.leader() == (term, old), "leader changed before cut")
+        log = self.logs(old)
+        for actor, block in blocks.items():
+            wid = self.ids[actor]
+            check(len(re.findall(rf"D4 granted request=\d+ term={term} worker={wid}\b", log)) == 1,
+                  "unexpected grant for " + actor)
+            expected = [] if actor == d else [str(block)]
+            for stage in ("applied", "ready"):
+                pattern = rf"D4 {stage} .*?term={term} .*?worker={wid} .*?block=(\d+)"
+                check(re.findall(pattern, log) == expected, f"wrong {stage} for {actor}")
+        check(log.count("D4 rename applied") == 1, "unexpected rename before cut")
+        elapsed = kill_at_fault(self.box, old, proc, start, window)
+        self.report("mixed-cut", term=term, old=old, workers=[a, b, c, d], blocks=blocks,
+                    seconds=elapsed, scheduled_before=before)
+
+        wait_for(lambda: self.leader()[0] > term, 25, "no election")
+        identity = self.leader()
+        newterm, new = identity
+        pause = f"read-through paused: unverified mount or unresolved staging term={newterm}"
+        wait_for(lambda: pause in self.logs(new), 12, "dirty takeover not paused")
+        check("startup blocked by nonempty staging directory" in self.logs(new), "wrong pause cause")
+        check(wait_for(self.members, 15, "heartbeat missing") == self.ids, "membership changed")
+
+        def verify(key):
+            self.check_paused(identity, sealed, key)
+            self.absent(writing)
+            self.absent(pending)
+            self.hit(hot, SIZE, a, seen)
+            check(not self.sink.attempts, "Transfer attempted")
+
+        verify("/root/after-election")
+        cursor = len(self.logs(old))
+        self.launch(old)
+        wait_for(lambda: f"became follower at term {newterm}," in self.logs(old)[cursor:],
+                 12, "old master did not rejoin as follower")
+        receipt = f"D4 receipt worker={self.ids[c]} block={bc}"
+        wait_for(lambda: receipt in self.logs(c), window + 3, "C never finished local write")
+        # Include late retries through the original 30s grant lifetime.
+        time.sleep(max(0, start + hold + 31 - time.monotonic()))
+        verify("/root/after-restart")
+        check(all(self.box.children[n].poll() is None for n in MASTERS + WORKERS), "child exited")
+        logs = "\n".join(self.logs(m) for m in MASTERS)
+        check(logs.count("D4 granted") == 4 and logs.count("D4 ready") == 3, "unexpected grant or ready")
+        check(logs.count("D4 rename applied") == 1, "unexpected rename")
+        for actor in (b, c, d):
+            check("D4 published" not in self.logs(actor), "old writer published")
+        copies = {}
+        for actor, block in blocks.items():
+            found = [(w, p.stat().st_size) for w in WORKERS
+                     for p in self.box.path(w + "-data").rglob(f"blk_{block}")]
+            # Unpublished local files may remain for reconciliation.
+            if found:
+                check(actor != d and found == [(actor, SIZE)], "wrong replica or duplicate")
+            copies[actor] = found
+        check(copies[a], "lost published block")
+        self.report("mixed-recovered", new=new, term=newterm, hot=seen, paused=True,
+                    copies=copies, scheduled_after=reservations(new))
+
+    def check_paused(self, identity, path, key="/root/after-pause"):
         self.fresh(key, SIZE)
         marker = len(self.logs(identity[1]))
         mark = len(self.source.events)
@@ -420,6 +523,8 @@ if __name__ == "__main__":
         with t.monitor():
             if sys.argv[3] in ("parallel", "exit"):
                 t.parallel(sys.argv[3] == "exit")
+            elif sys.argv[3] == "mixed":
+                t.mixed()
             elif sys.argv[3] == "session":
                 t.session_pause()
             elif sys.argv[3] == "pause":
