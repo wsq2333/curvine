@@ -14,6 +14,7 @@
 
 //! Single-producer trial. Losing even one frame ends the fill.
 use bytes::Bytes;
+use curvine_client_core::block::read_through_metrics as rt;
 use curvine_error::{FsError, FsResult};
 use curvine_io::DataSlice;
 use curvine_proto::READ_THROUGH_MAX_FRAME;
@@ -57,7 +58,12 @@ impl FillBudget {
         if length <= 0 {
             return None;
         }
-        let writer = self.writer.clone().try_acquire_owned().ok()?;
+        let writer = self
+            .writer
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| rt::event("writer_full"))
+            .ok()?;
         let (tx, rx) = mpsc::channel(SLOTS);
         Some((
             Producer {
@@ -99,12 +105,17 @@ impl Producer {
         {
             return None;
         }
-        let slot = self.tx.try_reserve_owned().ok()?;
+        let slot = self
+            .tx
+            .try_reserve_owned()
+            .map_err(|_| rt::event("queue_unavailable"))
+            .ok()?;
         let bytes = self
             .budget
             .bytes
             .clone()
             .try_acquire_many_owned(data.len() as u32)
+            .map_err(|_| rt::event("buffer_full"))
             .ok()?;
         self.budget
             .peak

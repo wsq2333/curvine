@@ -25,6 +25,7 @@ use crate::master::fs::{
     MasterFilesystem,
 };
 use curvine_client_core::block::read_through_control::{IDLE, LIFE};
+use curvine_client_core::block::read_through_metrics as rt;
 use curvine_config::read_through::{EligibleMount, PocConfig};
 use curvine_error::FsError;
 use curvine_fs_api::RpcCode;
@@ -231,7 +232,16 @@ impl Control {
         let m = self.mount.clone();
         let v = self.read_view(r, &m, id, &session, scope)?;
         let reply = v.acquire(&mut self.grants, Instant::now(), r);
+        rt::gauge("grants_used", self.grants.entries.len());
+        if fresh && reply.grant.is_none() {
+            rt::event(if self.grants.entries.len() >= self.grants.capacity {
+                "grants_full"
+            } else {
+                "grant_refused"
+            });
+        }
         if fresh && reply.grant.is_some() {
+            rt::event("granted");
             if let Some(reg) = &mut self.registry {
                 reg.cursor = id;
             }
@@ -276,6 +286,7 @@ impl Control {
     fn prepare(&mut self, q: &RtControl) -> Result<RtResponse> {
         let now = Instant::now();
         self.grants.expire(now);
+        let _time = rt::timer("prepare");
         self.done.retain(|_, v| v.until > now);
         let e = self.grants.entries.get(&q.ticket).ok_or(Why::RtStale)?;
         if !e.claimed
@@ -296,6 +307,7 @@ impl Control {
             .0;
         if let Some(a) = self.active.get(&q.worker) {
             if a.ticket != q.ticket {
+                rt::event("writer_busy");
                 return Err(Why::RtBusy);
             }
             if self.fs.fill_phase(&a.attempt).is_err() {
@@ -327,6 +339,8 @@ impl Control {
                     return Err(Why::RtBusy);
                 }
             };
+            rt::event("allocated");
+            rt::gauge("writers_active", self.active.len() + 1);
             self.active.insert(
                 q.worker,
                 Prepared {
@@ -460,6 +474,7 @@ impl Control {
                     && a.attempt.session == q.session
             })
             .ok_or(Why::RtStale)?;
+        let _time = rt::timer("complete");
         let result = if op == RtOp::RtAbort {
             if a.receipt.is_some() {
                 return Err(Why::RtStale);
@@ -599,6 +614,12 @@ impl Control {
             a.block.id,
             result
         );
+        rt::event(if result == Pub::RtPublished {
+            "published"
+        } else {
+            "retired_unpublished"
+        });
+        rt::gauge("writers_active", self.active.len());
         self.done.insert(
             a.ticket,
             Done {
@@ -781,7 +802,11 @@ async fn handle(
             #[cfg(feature = "fault-injection")]
             let r_id = r.request_id;
             let reply = tokio::task::spawn_blocking(move || {
-                let mut guard = state.try_lock().ok_or(Why::RtBusy)?;
+                let _time = rt::timer("acquire");
+                let mut guard = state.try_lock().ok_or_else(|| {
+                    rt::event("control_lock_busy");
+                    Why::RtBusy
+                })?;
                 let reply = guard.ready()?.acquire(&r)?;
                 if guard.cfg.is_some() && guard.epoch != guard.fs.serving_epoch().ok() {
                     return Err(Why::RtBypass);

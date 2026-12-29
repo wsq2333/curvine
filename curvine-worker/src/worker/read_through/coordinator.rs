@@ -15,6 +15,7 @@
 //! A single background job owns the write permit through result confirmation.
 use super::cache_writer::Fill;
 use crate::block::BlockStore;
+use curvine_client_core::block::read_through_metrics as rt;
 use curvine_client_core::block::{
     read_through::ReadFailure,
     read_through_control::{Peer, IDLE},
@@ -36,13 +37,16 @@ pub(super) async fn write(
         return;
     };
     let (length, etag) = (verified.length, verified.version.clone());
+    let _total = rt::timer("writer");
     let start = Instant::now();
+    let preparation = rt::timer("allocation_wait");
     // Reuse the original ticket on a lost reply. A second allocation is forbidden.
     let mut reply = peer.call(prepare.clone()).await;
     if matches!(
         reply,
         Err(ReadFailure::Busy | ReadFailure::Stale | ReadFailure::Denied)
     ) {
+        rt::event("prepare_refused");
         // Explicit first refusal: no earlier Prepare could have succeeded.
         return;
     }
@@ -66,6 +70,7 @@ pub(super) async fn write(
         .await
         .unwrap_or(Err(ReadFailure::Unavailable));
     }
+    drop(preparation);
     let allocation = reply.ok().and_then(|r| {
         Some((
             r.block?,
@@ -96,6 +101,7 @@ pub(super) async fn write(
     let mut block = ProtoUtils::extend_block_from_pb(block);
     block.len = length;
     let joined = tokio::task::spawn_blocking(move || {
+        let _disk = rt::timer("disk_stream");
         let result = fill.write_block_if(&store, worker, &block, || {
             if Instant::now() >= deadline {
                 return Err(FsError::invalid_argument("expired read-through writer"));
@@ -116,6 +122,7 @@ pub(super) async fn write(
             return;
         }
     };
+    let _confirm = rt::timer("confirm");
     prepare.op = RtOp::RtCommit as i32;
     prepare.receipt = Some(RtReceipt {
         block: meta.id(),
@@ -181,10 +188,12 @@ pub(super) async fn write(
         }
     }
     // An unknown publish is deliberately retained by the master.
+    rt::event("unconfirmed");
     log::warn!("read-through publication not confirmed before deadline");
 }
 
 async fn abort(peer: &Peer, mut msg: RtControl) {
+    rt::event("writer_abort");
     msg.op = RtOp::RtAbort as i32;
     msg.receipt = None;
     if peer.call(msg.clone()).await.is_err() {
