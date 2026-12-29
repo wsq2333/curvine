@@ -991,9 +991,27 @@ impl MasterFilesystem {
         a: &Attempt,
         admit: impl FnOnce() -> FsResult<()>,
     ) -> FsResult<Publication> {
+        self.update_publication(a, Some(admit))
+    }
+
+    /// A missing Status must not pin a committed rename forever. Confirmation
+    /// has no authority to start a rename, even if the original lease is live.
+    pub(in crate::master) fn confirm_publication(&self, a: &Attempt) -> FsResult<Publication> {
+        self.update_publication(a, None::<fn() -> FsResult<()>>)
+    }
+
+    fn update_publication(
+        &self,
+        a: &Attempt,
+        admit: Option<impl FnOnce() -> FsResult<()>>,
+    ) -> FsResult<Publication> {
         let mut d = self.fs_dir.write();
+        let confirm_only = admit.is_none();
         let outcome = self.publish_stage_locked(&mut d, a, admit)?;
-        if outcome == Publication::Published && self.conf.read_cache_reservation_enabled {
+        if outcome == Publication::Published
+            && self.conf.read_cache_reservation_enabled
+            && (!confirm_only || live(&self.worker_manager.read(), a).is_ok())
+        {
             let completion = self.enroll_fill(&mut d, a).ok().flatten();
             drop(d);
             if let Some(c) = completion {
@@ -1010,7 +1028,7 @@ impl MasterFilesystem {
         &self,
         d: &mut FsDir,
         a: &Attempt,
-        admit: impl FnOnce() -> FsResult<()>,
+        admit: Option<impl FnOnce() -> FsResult<()>>,
     ) -> FsResult<Publication> {
         use Publication::*;
         if d.fills.as_ref().is_some_and(|t| {
@@ -1022,6 +1040,9 @@ impl MasterFilesystem {
         let Ok(phase) = self.check_attempt(d, a) else {
             return Ok(Stale);
         };
+        if admit.is_none() && phase != Phase::Publishing {
+            return Ok(Unknown);
+        }
         let target = raw(d, a.object.target())?;
         if target.get_inode(-2).is_none_or(|p| p.id() != a.parent) {
             return Ok(Stale);
@@ -1044,7 +1065,9 @@ impl MasterFilesystem {
                 return Ok(Stale);
             }
             let epoch = self.fill_epoch(d)?;
-            if live(&self.worker_manager.read(), a).is_err() {
+            // A historical confirmation attests the applied namespace change,
+            // never the current liveness of that replica. RPCs still require it.
+            if admit.is_some() && live(&self.worker_manager.read(), a).is_err() {
                 return Ok(Stale);
             }
             if phase == Phase::Confirmed {
@@ -1065,6 +1088,9 @@ impl MasterFilesystem {
         if phase == Phase::Publishing {
             return Ok(Unknown);
         }
+        let Some(admit) = admit else {
+            return Ok(Unknown);
+        };
         if phase != Phase::Sealed {
             return Ok(Stale);
         }

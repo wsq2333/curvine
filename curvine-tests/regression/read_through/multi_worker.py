@@ -174,10 +174,11 @@ workers = [{",".join(workers)}]
                     applied=applied, heads=sum(e["method"] == "HEAD" for e in events))
         return actor, seen
 
-    def hit(self, path, size, actor, seen):
+    def hit(self, path, size, actor, seen, workers=WORKERS):
         self.worker = self.ids[actor]
         self.unchanged(path, size, seen)
-        before = {w: worker_bytes(self.nodes[w]["web"]) for w in WORKERS}
+        check(actor in workers, "expected worker unavailable")
+        before = {w: worker_bytes(self.nodes[w]["web"]) for w in workers}
         self.source.deny = True
         mark = len(self.source.events)
         try:

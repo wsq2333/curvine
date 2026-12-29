@@ -107,6 +107,10 @@ fn read_through_control_abandon_orders_and_expiry() {
 fn commit(c: &mut Control, fs: &MasterFilesystem, m: &EligibleMount) -> RtControl {
     let p = claimed(c, fs, m, 101, "/cache/object");
     let prepared = c.dispatch(WorkerMaster, &p).unwrap();
+    receipt_for(p, prepared)
+}
+
+fn receipt_for(p: RtControl, prepared: curvine_proto::RtResponse) -> RtControl {
     RtControl {
         op: RtCommit as i32,
         attempt: prepared.attempt.unwrap(),
@@ -383,11 +387,9 @@ fn read_through_prepare_waits_for_exact_add_block() {
     assert!(fs.fs_dir.read().take_entries().is_empty());
 }
 
-#[test]
-fn read_through_four_workers_replay_and_wrong_owner() {
+fn cluster_control(fs: &MasterFilesystem, m: &EligibleMount) -> Control {
     use curvine_config::read_through::{Topology, WorkerEndpoint};
-    let (fs, m) = setup();
-    multi_workers(&fs);
+    multi_workers(fs);
     let topology = Topology {
         cluster: "test".into(),
         masters: vec![],
@@ -406,6 +408,38 @@ fn read_through_four_workers_replay_and_wrong_owner() {
         q.worker = worker;
         c.dispatch(WorkerMaster, &q).unwrap();
     }
+    c
+}
+
+fn prepared_request(
+    c: &mut Control,
+    fs: &MasterFilesystem,
+    m: &EligibleMount,
+    id: u64,
+) -> RtControl {
+    let (_, mut req) = read_request(fs, m, id, 42, 1, "s");
+    req.path = format!("/cache/{id}");
+    let g = c.acquire(&req).unwrap().grant.unwrap();
+    let mut q = RtControl {
+        op: RtClaim as i32,
+        protocol: curvine_proto::READ_THROUGH_CLUSTER_PROTOCOL,
+        worker: g.worker,
+        ticket: g.ticket,
+        leader_term: Some(g.term),
+        ..message()
+    };
+    c.dispatch(WorkerMaster, &q).unwrap();
+    q.op = RtPrepare as i32;
+    q.verified = Some(req);
+    q
+}
+
+#[test]
+fn read_through_four_workers_replay_and_wrong_owner() {
+    let (fs, m) = setup();
+    let mut c = cluster_control(&fs, &m);
+    let mut q = message();
+    q.protocol = curvine_proto::READ_THROUGH_CLUSTER_PROTOCOL;
     for id in 1..=40 {
         let (_, mut req) = read_request(&fs, &m, id, 42, 1, "s");
         req.path = format!("/cache/{id}");
@@ -565,4 +599,65 @@ fn read_through_sweeper_cannot_overtake_another_worker() {
     assert_eq!(fs.publish_stage(&new).unwrap(), Publication::Unknown);
     log.apply(&fs);
     assert_eq!(fs.publish_stage(&new).unwrap(), Publication::Published);
+}
+
+#[test]
+fn read_through_reconcile_requires_exact_rename_without_status() {
+    use curvine_proto::RtPublication::*;
+    for lost_session in [true, false] {
+        let (mut log, fs, m) = logged();
+        let mut c = cluster_control(&fs, &m);
+        let p = prepared_request(&mut c, &fs, &m, 1);
+        assert_eq!(
+            c.dispatch(WorkerMaster, &p).unwrap().prepare_pending,
+            Some(true)
+        );
+        let allocation = fs.fs_dir.read().take_entries();
+        log.apply_ops(allocation);
+        let q = receipt_for(p.clone(), c.dispatch(WorkerMaster, &p).unwrap());
+        assert_eq!(
+            c.dispatch(WorkerMaster, &q).unwrap().publication,
+            Some(RtUnknown as i32)
+        );
+        let ops = fs.fs_dir.read().take_entries();
+        let mut wrong = ops.clone();
+        for entry in &mut wrong {
+            if let JournalEntry::Rename(r) = entry {
+                r.op_id += 1;
+            }
+        }
+        log.apply_ops(wrong);
+        c.reconcile();
+        let next = prepared_request(&mut c, &fs, &m, 2);
+        assert_eq!(c.dispatch(WorkerMaster, &next), Err(Why::RtBusy));
+        log.apply_ops(ops);
+        if lost_session {
+            fs.worker_manager
+                .write()
+                .worker_map
+                .workers
+                .get_mut(&q.worker)
+                .unwrap()
+                .worker_session_id = "new".into();
+        } else {
+            assert_eq!(
+                c.dispatch(WorkerMaster, &status(&q)).unwrap().publication,
+                Some(RtPublished as i32)
+            );
+        }
+        c.reconcile();
+        c.reconcile();
+        assert!(fs.fs_dir.read().take_entries().is_empty());
+        assert!(fs.file_status("/cache/1").unwrap().is_complete);
+        let replay = c.dispatch(WorkerMaster, &status(&q));
+        if lost_session {
+            assert!(replay.is_err());
+        } else {
+            assert_eq!(replay.unwrap().publication, Some(RtPublished as i32));
+        }
+        assert_eq!(
+            c.dispatch(WorkerMaster, &next).unwrap().prepare_pending,
+            Some(true)
+        );
+    }
 }

@@ -496,6 +496,22 @@ impl Control {
         Ok(publication(result))
     }
 
+    // Serialized with Commit and Status by the listener. Never retire on
+    // expiry, a missing replica, or the local pre-application of a rename.
+    pub(crate) fn reconcile(&mut self) {
+        if self.registry.is_none() {
+            return;
+        }
+        let Some(a) = &self.active else { return };
+        if a.receipt.is_some() {
+            match self.fs.confirm_publication(&a.attempt) {
+                Ok(Publication::Published) => self.retire(Pub::RtPublished),
+                Ok(Publication::Unknown) => {}
+                _ => log::warn!("read-through publication proof unavailable; retaining writer"),
+            }
+        }
+    }
+
     fn retire(&mut self, result: Pub) {
         let a = self.active.take().expect("validated active attempt");
         #[cfg(feature = "fault-injection")]
@@ -653,9 +669,8 @@ impl ListenerState {
         self.active.as_mut().ok_or(Why::RtBypass)
     }
     fn sweep(&mut self) {
-        if self.ready().is_err() {
-            return;
-        }
+        let Ok(control) = self.ready() else { return };
+        control.reconcile();
         if let Ok(result) = self.fs.sweep_stages(self.cursor.take(), 32) {
             self.cursor = result.next;
         }

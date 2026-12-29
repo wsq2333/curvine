@@ -136,6 +136,12 @@ pub(super) async fn write(
     #[cfg(feature = "fault-injection")]
     log::info!("D4 receipt worker={} block={}", worker, meta.id());
     let mut answer = peer.call(prepare.clone()).await;
+    crate::fault_point! {
+        async,
+        name: "worker.read_through.before_status",
+        description: "After Commit reply and before polling publication",
+        context: { "block_id" => meta.id(), "pid" => std::process::id() as i64 },
+    }
     let mut status = prepare.clone();
     status.op = RtOp::RtStatus as i32;
     status.receipt = None;

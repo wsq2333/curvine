@@ -469,6 +469,15 @@ impl JournalLoader {
                 }
             }
             self.fill_writer.applied_fill(&mutation, entry.term);
+            #[cfg(feature = "fault-injection")]
+            if let JournalEntry::Rename(e) = &mutation {
+                log::info!(
+                    "D4 rename applied term={} op={} index={}",
+                    entry.term,
+                    e.op_id,
+                    entry.index
+                );
+            }
         }
         crate::fault_point! {
             sync,

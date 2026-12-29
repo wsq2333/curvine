@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from bootstrap import terminate
 from crash import evidence, fetch
-from multi_worker import Cluster, MASTERS
+from multi_worker import Cluster, MASTERS, WORKERS
 from origin import Origin, single
 from runner import HOST, Sandbox, check, wait_for
 
@@ -121,6 +121,36 @@ class Failover(Cluster):
         check(evidence(rule(setup), point, pid) is None, "stale fault")
         return lambda: evidence(rule(), point, pid)
 
+    def lost_writer(self):
+        self.boot()
+        leader = self.leader()
+        actor = min(self.ids, key=self.ids.get)
+        hit = self.arm(actor, "worker.read_through.before_status")
+        path = "/root/no-status"
+        self.fresh(path, SIZE)
+        mark = len(self.source.events)
+        check(self.call("read", path, SIZE, True) == ["read", str(SIZE), str(SIZE)],
+              "foreground stalled")
+        block = wait_for(hit, 6, "Commit not completed")
+        single(self.source.events[mark:], actor, self.expected[path][0])
+        self.worker = self.ids[actor]
+        self.wait_visible_complete(path, SIZE)
+        wait_for(lambda: "D4 rename applied term=" in self.logs(leader[1]), 3, "not applied")
+        proc = self.box.children[actor]
+        proc.kill()
+        check(proc.wait(4) == -signal.SIGKILL, "worker kill not confirmed")
+        self.box.stop(actor)
+        started = time.monotonic()
+        retired = f"D4 retired worker={self.worker} block={block} outcome=RtPublished"
+        wait_for(lambda: retired in self.logs(leader[1]), 6, "writer leaked")
+        check(self.logs(leader[1]).count(retired) == 1, "duplicate retirement")
+        healthy = [w for w in WORKERS if w != actor]
+        wait_for(lambda: self.recovered(started, healthy), 15, "new key not cached")
+        check(time.monotonic() - started <= 15, "slow recovery")
+        check(not self.sink.attempts, "Transfer attempted")
+        check(self.worker != self.ids[actor] and self.leader() == leader, "unexpected handoff")
+        self.report("lost-writer", block=block, seconds=time.monotonic() - started)
+
     def scenario(self, cut):
         self.boot()
         term, old = self.leader()
@@ -187,7 +217,7 @@ class Failover(Cluster):
         self.report(cut, old=old, new=new, term=term, newterm=newterm, fault_id=block,
                     paused=dirty, seconds=round(elapsed, 3))
 
-    def recovered(self, start):
+    def recovered(self, start, workers=WORKERS):
         path = f"/root/recover-{time.monotonic_ns()}"
         self.fresh(path, SIZE)
         mark = len(self.source.events)
@@ -211,7 +241,7 @@ class Failover(Cluster):
         if not seen:
             self.report("missed-fill", actor=actor)
             return False
-        self.hit(path, SIZE, actor, seen)
+        self.hit(path, SIZE, actor, seen, workers)
         return True
 
 
@@ -220,7 +250,9 @@ if __name__ == "__main__":
     with Sandbox() as box, Origin(box) as source:
         t = Failover(box, source, *sys.argv[1:3])
         with t.monitor():
-            if sys.argv[3] == "partition":
+            if sys.argv[3] == "lost-writer":
+                t.lost_writer()
+            elif sys.argv[3] == "partition":
                 with ExitStack() as links:
                     t.partition(links)
             else:
