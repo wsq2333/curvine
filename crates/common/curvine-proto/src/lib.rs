@@ -27,6 +27,7 @@ pub mod display;
 
 /// Explicit peer support is required before opening this separate stream.
 pub const READ_THROUGH_PROTOCOL: u32 = 1;
+pub const READ_THROUGH_CLUSTER_PROTOCOL: u32 = 2;
 pub const READ_THROUGH_MAX_FRAME: u32 = 1024 * 1024;
 
 impl ReadThroughCommand {

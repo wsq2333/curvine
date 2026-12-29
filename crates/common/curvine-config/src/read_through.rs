@@ -325,6 +325,75 @@ pub struct ReadLoad {
     pub full: bool,
 }
 
+use std::net::SocketAddr;
+
+fn unset() -> SocketAddr {
+    ([0, 0, 0, 0], 0).into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MasterEndpoint {
+    pub id: u64,
+    pub addr: SocketAddr,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerEndpoint {
+    pub id: u32,
+    pub rpc: SocketAddr,
+    pub addr: SocketAddr,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Topology {
+    pub cluster: String,
+    pub masters: Vec<MasterEndpoint>,
+    pub workers: Vec<WorkerEndpoint>,
+}
+
+impl Topology {
+    pub fn validate(&self) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        let mut addrs = std::collections::HashSet::new();
+        let mut insert = |a: SocketAddr| {
+            a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast() && addrs.insert(a)
+        };
+        if self.cluster.is_empty()
+            || self.cluster.len() > 128
+            || self.masters.len() != 3
+            || !(1..=64).contains(&self.workers.len())
+            || !self
+                .masters
+                .iter()
+                .all(|e| e.id != 0 && ids.insert(e.id) && insert(e.addr))
+        {
+            return false;
+        }
+        ids.clear();
+        self.workers.iter().all(|w| {
+            w.id != 0
+                && ids.insert(u64::from(w.id))
+                && w.addr.ip() == w.rpc.ip()
+                && insert(w.addr)
+                && insert(w.rpc)
+        })
+    }
+    pub fn check_members(&self, conf: &crate::ClusterConf) -> bool {
+        self.validate()
+            && self.cluster == conf.cluster_id
+            && conf.journal.enable
+            && conf.journal.journal_addrs.len() == self.masters.len()
+            && self.masters.iter().all(|m| {
+                conf.journal.journal_addrs.iter().any(|p| {
+                    p.id == m.id && p.hostname == m.addr.ip().to_string() && p.port != m.addr.port()
+                })
+            })
+    }
+}
+
 // Explicit by presence. This is a single private mount, not a cluster default.
 // Only paths to role-specific key files are configurable, never key material.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,9 +403,14 @@ pub struct PocConfig {
     pub root: String,
     pub immutable: bool,
     pub direct_ufs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<Topology>,
+    #[serde(default)]
     pub worker_id: u32,
-    pub master_addr: std::net::SocketAddr,
-    pub worker_addr: std::net::SocketAddr,
+    #[serde(default = "unset")]
+    pub master_addr: SocketAddr,
+    #[serde(default = "unset")]
+    pub worker_addr: SocketAddr,
     pub key_dir: std::path::PathBuf,
 }
 
@@ -344,13 +418,26 @@ impl PocConfig {
     pub fn check(&self) -> Result<(), &'static str> {
         if !self.immutable
             || !self.direct_ufs
-            || self.worker_id == 0
             || self.mount_id == 0
             || !self.root.starts_with('/')
             || self.root[1..]
                 .split('/')
                 .any(|v| matches!(v, "" | "." | ".."))
             || !self.key_dir.is_absolute()
+        {
+            return Err("invalid read-through scope");
+        }
+        if let Some(t) = &self.topology {
+            if self.worker_id != 0
+                || self.master_addr != unset()
+                || self.worker_addr != unset()
+                || !t.validate()
+            {
+                return Err("invalid or mixed read-through topology");
+            }
+            return Ok(());
+        }
+        if self.worker_id == 0
             || self.worker_addr == self.master_addr
             || [self.master_addr, self.worker_addr]
                 .iter()
@@ -383,6 +470,7 @@ impl PocConfig {
 fn read_through_poc_is_explicit_and_scoped() {
     assert!(crate::ClusterConf::default().read_through_poc.is_none());
     let mut cfg = PocConfig {
+        topology: None,
         mount_id: 1,
         root: "/cache".into(),
         immutable: true,
@@ -398,4 +486,28 @@ fn read_through_poc_is_explicit_and_scoped() {
     cfg.immutable = true;
     cfg.root = "/cache/../other".into();
     assert!(cfg.check().is_err());
+}
+
+#[test]
+fn read_through_topology_rejects_ambiguous_routes() {
+    let mut t = Topology {
+        cluster: "test".into(),
+        masters: (1..=3)
+            .map(|id| MasterEndpoint {
+                id,
+                addr: ([127, 0, 0, id as u8], 10240).into(),
+            })
+            .collect(),
+        workers: vec![WorkerEndpoint {
+            id: 7,
+            rpc: ([127, 0, 0, 1], 8997).into(),
+            addr: ([127, 0, 0, 1], 10241).into(),
+        }],
+    };
+    assert!(t.validate());
+    t.workers.push(t.workers[0].clone());
+    assert!(!t.validate());
+    t.workers.pop();
+    t.workers[0].addr = t.masters[0].addr;
+    assert!(!t.validate());
 }

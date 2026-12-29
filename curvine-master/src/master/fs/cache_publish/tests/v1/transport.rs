@@ -46,6 +46,7 @@ impl Listeners {
             .collect();
         let addr = |n: usize| -> SocketAddr { sockets[n].local_addr().unwrap() };
         let cfg = PocConfig {
+            topology: None,
             mount_id: 9,
             root: "/cache".into(),
             immutable: true,

@@ -605,6 +605,7 @@ message RtControl {
     required string attempt = 6;
     optional RtReceipt receipt = 7;
     optional AcquireReadThroughRequest verified = 8;
+    optional uint64 leader_term = 9;
 }
 enum RtPublication {
     RT_PUBLISHED = 1;
@@ -620,4 +621,5 @@ message RtResponse {
     optional ExtendedBlockProto block = 5;
     optional RtPublication publication = 6;
     optional uint64 remaining_ms = 7;
+    optional bool prepare_pending = 8;
 }
