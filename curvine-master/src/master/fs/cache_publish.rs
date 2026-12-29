@@ -270,8 +270,13 @@ impl MasterFilesystem {
             .filter(|p| p.is_dir())
             .ok_or_else(stale)?
             .id();
+        // An abandoned pending allocation still owns the journal slot.
+        let pending = d
+            .journal_writer
+            .fill_overdue(Instant::now(), Duration::ZERO);
         let t = d.trial()?;
-        if epoch != t.attempts.epoch
+        if (t.multi && (t.deletion.is_some() || pending))
+            || epoch != t.attempts.epoch
             || v.mount.info().mount_id != t.mount.info().mount_id
             || t.mount.fingerprint() != v.mount.fingerprint()
         {
@@ -365,6 +370,13 @@ impl FsDir {
         }
         let w = t.writers.get(&id).ok_or_else(stale)?;
         Ok(Some((w.worker, w.session.clone())))
+    }
+    pub(crate) fn allocation_owner(&self, path: &str, id: i64) -> FsResult<Option<(u64, u32)>> {
+        if !self.allocating_stage(path, id) {
+            return Ok(None);
+        }
+        let term = self.fills.as_ref().ok_or_else(stale)?.attempts.epoch.term;
+        Ok(self.fill_target(id)?.map(|(worker, _)| (term, worker)))
     }
     pub(super) fn allocating_stage(&self, path: &str, id: i64) -> bool {
         self.fills
@@ -567,7 +579,9 @@ impl MasterFilesystem {
         }
         // Even an applied rename still owns the confirmation slot until
         // the publishing task observes it or releases its capability.
-        if t.attempts.awaiting_publication() {
+        // A delete started during a different worker's write could otherwise
+        // occupy its publication slot until a remote acknowledgement arrives.
+        if t.attempts.awaiting_publication() || (t.multi && t.attempts.live_writer()) {
             outcome.waiting = 1;
             outcome.next = cursor;
             return Ok(outcome);
@@ -1070,6 +1084,32 @@ impl MasterFilesystem {
 }
 
 impl MasterFilesystem {
+    pub(crate) fn allocation_ready(&self, a: &Attempt, block: i64) -> FsResult<bool> {
+        let mut d = self.fs_dir.write();
+        if !d.trial()?.multi {
+            return Ok(true);
+        }
+        if self.check_attempt(&mut d, a)? != Phase::Writing {
+            return Err(stale());
+        }
+        let src = d.stage_path(a)?;
+        let inode = src.get_last_inode().ok_or_else(stale)?;
+        let file = inode.as_file_ref()?;
+        let [b] = file.blocks.as_slice() else {
+            return Err(stale());
+        };
+        if b.id != block || !matches!(b.locs.as_deref(),Some([l]) if l.worker_id==a.worker) {
+            return Err(stale());
+        }
+        live(&self.worker_manager.read(), a)?;
+        Ok(d.journal_writer.allocation_confirmed(
+            src.path(),
+            self.fill_epoch(&d)?.term,
+            block,
+            a.worker,
+        ))
+    }
+
     pub fn allocate_stage_block(&self, a: &Attempt) -> FsResult<LocatedBlock> {
         let mut d = self.fs_dir.write();
         if self.check_attempt(&mut d, a)? != Phase::Writing {

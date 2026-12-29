@@ -394,6 +394,7 @@ impl JournalLoader {
                 let stage = match &op_entry {
                     JournalEntry::Rename(e) => Some(&e.src),
                     JournalEntry::Delete(e) => Some(&e.path),
+                    JournalEntry::AddBlock(e) => Some(&e.path),
                     _ => None,
                 };
                 if stage.is_some_and(|s| s.contains("/.curvine-rt-stage/")) {

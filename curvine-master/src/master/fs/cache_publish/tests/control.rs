@@ -359,6 +359,82 @@ fn read_through_target_losing_capacity_never_redirects() {
 }
 
 #[test]
+fn read_through_prepare_waits_for_exact_add_block() {
+    let (mut log, fs, m) = logged();
+    let mut c = registered(&fs, &m);
+    multi_workers(&fs);
+    let q = claimed(&mut c, &fs, &m, 1, "/cache/object");
+    let pending = c.dispatch(WorkerMaster, &q).unwrap();
+    assert_eq!(pending.prepare_pending, Some(true));
+    assert!(pending.block.is_none());
+    let ops = fs.fs_dir.read().take_entries();
+    let mut wrong = ops.clone();
+    for op in &mut wrong {
+        if let JournalEntry::AddBlock(e) = op {
+            e.op_id += 1;
+        }
+    }
+    log.apply_ops(wrong);
+    assert_eq!(c.dispatch(WorkerMaster, &q).unwrap(), pending);
+    log.apply_ops(ops);
+    let ready = c.dispatch(WorkerMaster, &q).unwrap();
+    assert!(ready.block.is_some());
+    assert_eq!(c.dispatch(WorkerMaster, &q).unwrap().block, ready.block);
+    assert!(fs.fs_dir.read().take_entries().is_empty());
+}
+
+#[test]
+fn read_through_pending_delete_fences_another_worker() {
+    let (mut log, fs, m) = logged();
+    multi_workers(&fs);
+    let a = claim(&fs, &m, 1);
+    let old = allocate(&fs, &a);
+    log.apply(&fs);
+    drop(a);
+    log.dispatch(&fs, old.block);
+    let (v, req) = read_request(&fs, &m, 2, 42, 2, "s");
+    assert!(fs.claim_fill(&v, &req).is_err());
+    assert_eq!(
+        fs.worker_manager
+            .read()
+            .get_worker(2)
+            .unwrap()
+            .scheduled_bytes,
+        0
+    );
+    assert_eq!(balance(&fs), m.block_size());
+}
+
+#[test]
+fn read_through_replaced_session_cannot_take_bound_credit() {
+    let (mut log, fs, m) = logged();
+    multi_workers(&fs);
+    let a = claim(&fs, &m, 1);
+    let other = 4096;
+    fs.worker_manager
+        .write()
+        .worker_map
+        .workers
+        .get_mut(&1)
+        .unwrap()
+        .schedule_bytes(other);
+    let old = allocate(&fs, &a);
+    assert_eq!(balance(&fs), other + m.block_size());
+    log.apply(&fs);
+    assert!(fs.allocation_ready(&a, old.block).unwrap());
+    fs.worker_manager
+        .write()
+        .worker_map
+        .workers
+        .get_mut(&1)
+        .unwrap()
+        .worker_session_id = "new".into();
+    assert!(fs.allocation_ready(&a, old.block).is_err());
+    assert!(fs.seal_stage(&a, old).is_err());
+    assert_eq!(balance(&fs), other + m.block_size());
+}
+
+#[test]
 fn read_through_early_reclaim_never_rebinds_another_credit() {
     let (fs, m) = setup();
     multi_workers(&fs);
@@ -373,4 +449,28 @@ fn read_through_early_reclaim_never_rebinds_another_credit() {
     w.settle_scheduled_block(b.block, 0);
     assert_eq!(w.scheduled_bytes, 4096);
     assert_eq!(w.scheduled_blocks[&99].1, 4096);
+}
+
+#[test]
+fn read_through_sweeper_cannot_overtake_another_worker() {
+    let (mut log, fs, m) = logged();
+    multi_workers(&fs);
+    let old = claim(&fs, &m, 1);
+    allocate(&fs, &old);
+    assert!(fs.abort_stage(&old).unwrap());
+    drop(old);
+    let (v, req) = read_request(&fs, &m, 2, 42, 2, "s");
+    assert!(fs.claim_fill(&v, &req).is_err());
+    log.apply(&fs);
+    let new = fs.claim_fill(&v, &req).unwrap();
+    let block = allocate(&fs, &new);
+    log.apply(&fs);
+    assert_eq!(fs.sweep_at(None, 32, i64::MAX).unwrap().waiting, 1);
+    assert!(fs.fs_dir.read().take_entries().is_empty());
+    assert!(fs.allocation_ready(&new, block.block).unwrap());
+    fs.seal_stage(&new, block).unwrap();
+    log.apply(&fs);
+    assert_eq!(fs.publish_stage(&new).unwrap(), Publication::Unknown);
+    log.apply(&fs);
+    assert_eq!(fs.publish_stage(&new).unwrap(), Publication::Published);
 }

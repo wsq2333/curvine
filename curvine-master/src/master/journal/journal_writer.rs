@@ -307,6 +307,29 @@ impl JournalWriter {
             blocks: file.blocks.clone(),
             commit_block,
         };
+        #[cfg(feature = "read-through-poc")]
+        if self.enable && entry.path.contains("/.curvine-rt-stage/") {
+            if let Some((term, worker)) = fs_dir.allocation_owner(&entry.path, file.id)? {
+                let [block] = entry.blocks.as_slice() else {
+                    return err_box!("invalid stage allocation");
+                };
+                let mut slot = self.fill.lock();
+                if !matches!(block.locs.as_deref(),Some([l]) if l.worker_id==worker)
+                    || slot.as_ref().is_some_and(|p| !p.applied)
+                {
+                    return err_box!("unresolved stage operation");
+                }
+                *slot = Some(PendingFill {
+                    src: entry.path.clone(),
+                    dst: None,
+                    term,
+                    op: Some(entry.op_id),
+                    allocation: Some((block.id, worker)),
+                    applied: false,
+                    since: std::time::Instant::now(),
+                });
+            }
+        }
         self.send(fs_dir, JournalEntry::AddBlock(entry))
     }
 
@@ -584,6 +607,7 @@ struct PendingFill {
     src: String,
     dst: Option<String>,
     term: u64,
+    allocation: Option<(i64, u32)>,
     op: Option<u64>,
     applied: bool,
     since: std::time::Instant,
@@ -604,6 +628,7 @@ impl JournalWriter {
             src: src.into(),
             dst: dst.map(str::to_owned),
             term,
+            allocation: None,
             op: None,
             applied: false,
             since: std::time::Instant::now(),
@@ -617,25 +642,46 @@ impl JournalWriter {
             .is_some_and(|p| !p.applied && now.saturating_duration_since(p.since) >= ttl)
     }
 
+    pub(crate) fn allocation_confirmed(&self, src: &str, term: u64, id: i64, worker: u32) -> bool {
+        self.fill.lock().as_ref().is_some_and(|p| {
+            p.src == src && p.term == term && p.applied && p.allocation == Some((id, worker))
+        })
+    }
+
     pub(crate) fn applied_fill(&self, entry: &JournalEntry, term: u64) {
-        let (src, dst, op) = match entry {
-            JournalEntry::Rename(e) if e.flags == RenameFlags::NO_REPLACE.bits() => {
-                (&e.src, Some(&e.dst), e.op_id)
+        let (src, dst, op, allocation) = match entry {
+            JournalEntry::AddBlock(e) => {
+                let [b] = e.blocks.as_slice() else { return };
+                let Some([loc]) = b.locs.as_deref() else {
+                    return;
+                };
+                (&e.path, None, e.op_id, Some((b.id, loc.worker_id)))
             }
-            JournalEntry::Delete(e) => (&e.path, None, e.op_id),
+            JournalEntry::Rename(e) if e.flags == RenameFlags::NO_REPLACE.bits() => {
+                (&e.src, Some(&e.dst), e.op_id, None)
+            }
+            JournalEntry::Delete(e) => (&e.path, None, e.op_id, None),
             _ => return,
         };
         if let Some(p) = self.fill.lock().as_mut() {
-            if p.term == term && p.op == Some(op) && &p.src == src && p.dst.as_ref() == dst {
+            if p.allocation == allocation
+                && p.term == term
+                && p.op == Some(op)
+                && &p.src == src
+                && p.dst.as_ref() == dst
+            {
                 p.applied = true;
             }
         }
     }
     pub(crate) fn fill_confirmed(&self, src: &str, dst: Option<&str>, term: u64) -> bool {
-        self.fill
-            .lock()
-            .as_ref()
-            .is_some_and(|p| p.src == src && p.dst.as_deref() == dst && p.term == term && p.applied)
+        self.fill.lock().as_ref().is_some_and(|p| {
+            p.allocation.is_none()
+                && p.src == src
+                && p.dst.as_deref() == dst
+                && p.term == term
+                && p.applied
+        })
     }
 }
 

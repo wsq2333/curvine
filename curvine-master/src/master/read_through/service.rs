@@ -260,6 +260,17 @@ impl Control {
         }
         let a = self.active.as_ref().ok_or(Why::RtStale)?;
         let mut reply = ok();
+        if !self
+            .fs
+            .allocation_ready(&a.attempt, a.block.id)
+            .map_err(|_| Why::RtStale)?
+        {
+            reply.prepare_pending = Some(true);
+            return Ok(reply);
+        }
+        if Instant::now() >= a.until {
+            return Err(Why::RtStale);
+        }
         reply.block = Some(a.block.clone());
         reply.attempt = Some(a.attempt.id().into());
         reply.remaining_ms = Some(
