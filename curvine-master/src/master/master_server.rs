@@ -295,7 +295,13 @@ impl Master {
                 rpc_server.add_shutdown_hook(move || {
                     let _ = tx.send(());
                 });
-                (cfg, rpc_server.service().fs.clone(), rx)
+                use curvine_raft::conf::JournalConfExt;
+                (
+                    cfg,
+                    rpc_server.service().fs.clone(),
+                    rx,
+                    rpc_server.service().conf.journal.node_id().ok(),
+                )
             });
         // The embedded transfer service owns background loops (leadership
         // supervisor, snapshot refresh). Tie their lifetime to the RPC server so
@@ -323,8 +329,14 @@ impl Master {
         self.mount_manager.restore_best_effort();
 
         #[cfg(feature = "read-through-poc")]
-        if let Some((cfg, fs, stop)) = poc {
-            if let Err(e) = super::read_through::service::listen(&cfg, fs, stop).await {
+        if let Some((cfg, fs, stop, id)) = poc {
+            use super::read_through::service;
+            let result = if cfg.topology.is_some() {
+                service::listen_cluster(cfg, id.unwrap_or_default(), fs, stop).await
+            } else {
+                service::listen(&cfg, fs, stop).await
+            };
+            if let Err(e) = result {
                 warn!("read-through disabled: {}", e);
             }
         }

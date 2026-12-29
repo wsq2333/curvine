@@ -432,6 +432,33 @@ fn read_through_four_workers_replay_and_wrong_owner() {
 }
 
 #[test]
+fn read_through_reentry_requires_clean_applied_epoch() {
+    for dirty in [false, true] {
+        let (fs, m) = setup();
+        multi_workers(&fs);
+        if dirty {
+            let a = claim(&fs, &m, 1);
+            fs.begin_stage(&a).unwrap();
+        }
+        let start = || {
+            fs.install_trial(
+                m.clone(),
+                1,
+                Duration::from_secs(30),
+                TrialState::Running,
+                true,
+            )
+        };
+        assert!(start().is_err());
+        fs.master_monitor.set_term_for_test(42);
+        assert!(fs.serving_epoch().is_err());
+        assert!(start().is_err());
+        fs.master_monitor.set_applied_term_for_test(42);
+        assert_eq!(start().is_ok(), !dirty);
+    }
+}
+
+#[test]
 fn read_through_pending_delete_fences_another_worker() {
     let (mut log, fs, m) = logged();
     multi_workers(&fs);
@@ -480,6 +507,23 @@ fn read_through_replaced_session_cannot_take_bound_credit() {
     assert!(fs.allocation_ready(&a, old.block).is_err());
     assert!(fs.seal_stage(&a, old).is_err());
     assert_eq!(balance(&fs), other + m.block_size());
+}
+
+#[test]
+fn read_through_restore_fences_old_allocation() {
+    let (mut log, fs, m) = logged();
+    multi_workers(&fs);
+    let a = claim(&fs, &m, 1);
+    let b = allocate(&fs, &a);
+    log.apply(&fs);
+    let checkpoint = fs.fs_dir.read().create_checkpoint(19).unwrap();
+    fs.fs_dir.write().restore(checkpoint, 0).unwrap();
+    assert!(fs.allocation_ready(&a, b.block).is_err());
+    assert!(fs.seal_stage(&a, b).is_err());
+    assert!(fs
+        .install_trial(m, 1, Duration::from_secs(30), TrialState::Running, true)
+        .is_err());
+    assert!(!fs.exists("/cache/object").unwrap());
 }
 
 #[test]

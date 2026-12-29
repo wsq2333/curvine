@@ -15,7 +15,7 @@
 //! Leader-local coordinator for the single-writer read-through experiment.
 //! The connection decides the role. No worker or client can construct an Attempt.
 use super::{
-    attempt::Attempt,
+    attempt::{Attempt, Epoch},
     authority::{serving_term, ReadView},
     registry::Registry,
     Grants,
@@ -571,7 +571,64 @@ fn publication(p: Pub) -> RtResponse {
     }
 }
 
-async fn handle(socket: TcpStream, keys: Arc<[Key; 2]>, state: Arc<Mutex<Control>>) -> Option<()> {
+struct ListenerState {
+    fs: MasterFilesystem,
+    cfg: Option<PocConfig>,
+    epoch: Option<Epoch>,
+    active: Option<Control>,
+    cursor: Option<String>,
+    blocked: bool,
+}
+impl ListenerState {
+    fn ready(&mut self) -> Result<&mut Control> {
+        if let Some(cfg) = &self.cfg {
+            let epoch = self.fs.serving_epoch().ok();
+            if epoch != self.epoch {
+                self.epoch = epoch;
+                self.active = None;
+                self.cursor = None;
+                self.blocked = false;
+            }
+            let epoch = epoch.ok_or(Why::RtBypass)?;
+            if self.active.is_none() {
+                let mount = self.fs.start_poc(cfg, LIFE).map_err(|_| {
+                    if !self.blocked {
+                        log::warn!(
+                            "read-through paused: unverified mount or unresolved staging term={}",
+                            epoch.term
+                        );
+                        self.blocked = true;
+                    }
+                    Why::RtBypass
+                })?;
+                if self.fs.serving_epoch().ok() != Some(epoch) {
+                    return Err(Why::RtBypass);
+                }
+                self.active = Some(Control::cluster(
+                    self.fs.clone(),
+                    mount,
+                    cfg.topology.clone().ok_or(Why::RtInvalid)?,
+                ));
+                log::info!("read-through serving term={}", epoch.term);
+            }
+        }
+        self.active.as_mut().ok_or(Why::RtBypass)
+    }
+    fn sweep(&mut self) {
+        if self.ready().is_err() {
+            return;
+        }
+        if let Ok(result) = self.fs.sweep_stages(self.cursor.take(), 32) {
+            self.cursor = result.next;
+        }
+    }
+}
+
+async fn handle(
+    socket: TcpStream,
+    keys: Arc<Vec<Key>>,
+    state: Arc<Mutex<ListenerState>>,
+) -> Option<()> {
     let (socket, role, bound) = Key::accept_bound(socket, keys.as_ref(), &[]).await.ok()?;
     let mut frame = RpcFrame::with_client(socket, 64 << 10);
     let msg = frame.receive().await.ok()?;
@@ -583,7 +640,12 @@ async fn handle(socket: TcpStream, keys: Arc<[Key; 2]>, state: Arc<Mutex<Control
         RpcCode::AcquireReadThrough if role == Pair::ClientMaster => {
             let r = msg.parse_header::<Request>().ok()?;
             let reply = tokio::task::spawn_blocking(move || {
-                state.try_lock().ok_or(Why::RtBusy)?.acquire(&r)
+                let mut guard = state.try_lock().ok_or(Why::RtBusy)?;
+                let reply = guard.ready()?.acquire(&r)?;
+                if guard.cfg.is_some() && guard.epoch != guard.fs.serving_epoch().ok() {
+                    return Err(Why::RtBypass);
+                }
+                Ok(reply)
             })
             .await
             .ok()?
@@ -605,10 +667,31 @@ async fn handle(socket: TcpStream, keys: Arc<[Key; 2]>, state: Arc<Mutex<Control
                 }
             }
             let reply = tokio::task::spawn_blocking(move || {
-                let mut control = state.lock();
+                let mut guard = state.lock();
+                let control = match guard.ready() {
+                    Ok(c) => c,
+                    Err(why) => {
+                        let response = RtResponse {
+                            outcome: why as i32,
+                            ..Default::default()
+                        };
+                        #[cfg(feature = "fault-injection")]
+                        let response = (response, None);
+                        return Some(response);
+                    }
+                };
                 #[cfg(feature = "fault-injection")]
                 let active = control.active.as_ref().map(|a| a.block.id);
-                let reply = control.dispatch(role, &q).unwrap_or_else(|why| RtResponse {
+                let result = control.dispatch(role, &q);
+                let result = if guard.cfg.is_some() && guard.epoch != guard.fs.serving_epoch().ok()
+                {
+                    Err(Why::RtBypass)
+                } else {
+                    result
+                };
+                #[cfg(any(test, feature = "fault-injection"))]
+                let control = guard.active.as_mut()?;
+                let reply = result.unwrap_or_else(|why| RtResponse {
                     outcome: why as i32,
                     ..Default::default()
                 });
@@ -669,10 +752,54 @@ pub(crate) async fn listen(
     Ok(())
 }
 
-type Endpoint = (TcpListener, Arc<[Key; 2]>);
+type Endpoint = (TcpListener, Arc<Vec<Key>>);
+
+pub(crate) async fn listen_cluster(
+    cfg: PocConfig,
+    id: u64,
+    fs: MasterFilesystem,
+    stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    cfg.check().map_err(|_| invalid())?;
+    let t = cfg.topology.as_ref().ok_or_else(invalid)?;
+    let addr = t
+        .masters
+        .iter()
+        .find(|e| e.id == id)
+        .ok_or_else(invalid)?
+        .addr;
+    let mut keys = vec![Key::scoped(
+        &cfg.key_dir,
+        Pair::ClientMaster,
+        &t.cluster,
+        0,
+    )?];
+    for w in &t.workers {
+        keys.push(Key::scoped(
+            &cfg.key_dir,
+            Pair::WorkerMaster,
+            &t.cluster,
+            w.id,
+        )?);
+    }
+    serve_state(
+        (TcpListener::bind(addr).await?, Arc::new(keys)),
+        ListenerState {
+            fs,
+            cfg: Some(cfg),
+            epoch: None,
+            active: None,
+            cursor: None,
+            blocked: false,
+        },
+        stop,
+    );
+    Ok(())
+}
 
 async fn bind(cfg: &PocConfig) -> io::Result<Endpoint> {
-    let keys = Arc::new([
+    let keys = Arc::new(vec![
         Key::load(&cfg.key_dir, Pair::ClientMaster)?,
         Key::load(&cfg.key_dir, Pair::WorkerMaster)?,
     ]);
@@ -689,24 +816,34 @@ pub(crate) async fn run(
     Ok(())
 }
 
-fn serve((listener, keys): Endpoint, state: Control, mut stop: oneshot::Receiver<()>) {
-    let fs = state.fs.clone();
+fn serve((listener, keys): Endpoint, state: Control, stop: oneshot::Receiver<()>) {
+    serve_state(
+        (listener, keys),
+        ListenerState {
+            fs: state.fs.clone(),
+            cfg: None,
+            epoch: None,
+            active: Some(state),
+            cursor: None,
+            blocked: false,
+        },
+        stop,
+    );
+}
+fn serve_state((listener, keys): Endpoint, state: ListenerState, mut stop: oneshot::Receiver<()>) {
     let state = Arc::new(Mutex::new(state));
     tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
         let mut tick = tokio::time::interval(IDLE);
-        let mut cursor = None;
+
         loop {
             tokio::select! {
             biased;
             _=&mut stop=>break,
             _=tasks.join_next(),if !tasks.is_empty()=>{},
             _=tick.tick()=>{
-            let copy=fs.clone();
-            let next=cursor.take();
-            if let Ok(Ok(result))=tokio::task::spawn_blocking(move||copy.sweep_stages(next,32)).await{
-            cursor=result.next;
-            }
+            let copy=state.clone();
+            let _=tokio::task::spawn_blocking(move||copy.lock().sweep()).await;
             },
             io=listener.accept(),if tasks.len()<64=>{
             let Ok((sock,_))=io else{break};

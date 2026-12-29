@@ -147,6 +147,9 @@ impl MasterFilesystem {
     ) -> FsResult<()> {
         self.install_fill_trial(mount, generation, ttl, TrialState::Running)
     }
+    pub(crate) fn serving_epoch(&self) -> FsResult<Epoch> {
+        self.fill_epoch(&self.fs_dir.read())
+    }
     pub(crate) fn start_poc(
         &self,
         cfg: &curvine_config::read_through::PocConfig,
@@ -158,8 +161,13 @@ impl MasterFilesystem {
             .get_mount_point(cfg.mount_id)?
             .ok_or_else(stale)?;
         let mount = cfg.resolve(&info, &self.conf).map_err(|_| stale())?;
-        self.install_fill_trial(mount.clone(), 1, ttl, TrialState::Running)?;
-        self.fs_dir.write().trial()?.multi = cfg.topology.is_some();
+        self.install_trial(
+            mount.clone(),
+            1,
+            ttl,
+            TrialState::Running,
+            cfg.topology.is_some(),
+        )?;
         Ok(mount)
     }
 
@@ -174,6 +182,7 @@ impl MasterFilesystem {
         Ok(t.attempts.generation())
     }
 
+    #[cfg(test)]
     fn install_fill_trial(
         &self,
         mount: EligibleMount,
@@ -181,10 +190,37 @@ impl MasterFilesystem {
         ttl: Duration,
         state: TrialState,
     ) -> FsResult<()> {
+        self.install_trial(mount, generation, ttl, state, false)
+    }
+    fn install_trial(
+        &self,
+        mount: EligibleMount,
+        mut generation: u64,
+        ttl: Duration,
+        state: TrialState,
+        multi: bool,
+    ) -> FsResult<()> {
         let mut d = self.fs_dir.write();
         let epoch = self.fill_epoch(&d)?;
         let root = &mount.info().cv_path;
-        if root == "/" || root.ends_with('/') || d.fills.is_some() {
+        // A stale local pre-apply, writer or delete is not evidence of a clean handoff.
+        if let Some(old) = d.fills.as_ref() {
+            if !multi
+                || !old.multi
+                || old.attempts.epoch == epoch
+                || old.state != TrialState::Running
+                || old.mount.fingerprint() != mount.fingerprint()
+                || old.deletion.is_some()
+                || old.attempts.live_writer()
+                || !old.writers.is_empty()
+                || d.journal_writer
+                    .fill_overdue(Instant::now(), Duration::ZERO)
+            {
+                return Err(stale());
+            }
+            generation = old.attempts.generation().checked_add(1).ok_or_else(stale)?;
+        }
+        if root == "/" || root.ends_with('/') {
             return err_box!("invalid or duplicate trial mount");
         }
         Self::check_fill_mount(&d, &mount)?;
@@ -213,7 +249,7 @@ impl MasterFilesystem {
             None => None,
         };
         d.fills = Some(Box::new(Trial {
-            multi: false,
+            multi,
             mount,
             attempts,
             staging,
