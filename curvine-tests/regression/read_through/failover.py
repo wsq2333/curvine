@@ -199,15 +199,81 @@ class Failover(Cluster):
         check(self.call("read", path, SIZE, True) == ["read", str(SIZE), str(SIZE)],
               "foreground stalled")
         block = wait_for(hit, 5, "disk fault missed")
-        retired = f"block={block} outcome=RtStaleResult"
-        wait_for(lambda: retired in self.logs(identity[1]), 40, "writer did not abort")
+        reason = "read-through paused: writable grant without writer exit proof"
+        wait_for(lambda: reason in self.logs(identity[1]), 40, "missing writer deadline pause")
         self.box.stop(actor)
         self.launch(actor)
-        reasons = ("staging session changed", "deletion session lost")
-        wait_for(lambda: any("read-through paused: " + reason in self.logs(identity[1])
-                             for reason in reasons), 17, "missing session pause")
         self.check_paused(identity, path)
         self.report("session-pause", block=block)
+
+    def parallel(self, crash=False):
+        self.boot()
+        identity = self.leader()
+        delay = 18000 if crash else 7000
+        hits = {w: self.arm(w, POINTS["disk"], delay) for w in WORKERS}
+        paths = [f"/root/overlap-{i}" for i in range(4)]
+        for path in paths:
+            self.fresh(path, SIZE)
+        self.config("client", True)
+        mark = len(self.source.events)
+        start = time.monotonic()
+        # Stagger admission: simultaneous Acquire may legitimately bypass
+        # on try_lock contention. Each prior disk writer must still be open.
+        blocks = {}
+        opened = {}
+        for i, path in enumerate(paths):
+            result = self.call("read", path, SIZE, True, False, f"racer{i}")
+            check(result == ["read", str(SIZE), str(SIZE)], "stalled foreground or bypass")
+            actor = next(e["actor"] for e in self.source.events[mark:]
+                         if e["path"] == self.expected[path][0].path and e["method"] == "GET")
+            check(actor in hits and actor not in blocks, "wrong writer")
+            blocks[actor] = wait_for(hits[actor], 3, "no open block on " + actor)
+            opened[actor] = time.monotonic() - start
+        check(len(set(blocks.values())) == 4, "shared block identity")
+        foreground = time.monotonic() - start
+        events = self.source.events[mark:]
+        actors = {}
+        for path in paths:
+            self.absent(path)
+            obj = self.expected[path][0]
+            calls = [e for e in events if e["path"] == obj.path]
+            actor = next(e["actor"] for e in calls if e["method"] == "GET")
+            single(calls, actor, obj)
+            actors[path] = actor
+        check(set(actors.values()) == set(WORKERS), "not four distinct writers")
+        # Even the earliest possible hit cannot have returned from disk_open.
+        overlap = delay / 1000 - (time.monotonic() - start)
+        check(overlap > 0 and all(self.box.children[w].poll() is None for w in WORKERS),
+              "no proven four-way overlap")
+        self.report("disk-open", observed=opened, blocks=blocks, actors=actors,
+                    foreground=foreground, minimum_overlap=overlap)
+        if crash:
+            actor = WORKERS[0]
+            proc = self.box.children[actor]
+            proc.kill()
+            check(proc.wait(4) == -signal.SIGKILL, "writer kill not confirmed")
+            self.box.stop(actor)
+            self.launch(actor)
+            reason = "read-through paused: writable grant without writer exit proof"
+            wait_for(lambda: reason in self.logs(identity[1]), 14, "unproven exit not fenced")
+            check(time.monotonic() - start < delay / 1000, "late pause")
+            self.check_paused(identity, paths[0])
+            time.sleep(max(0, delay / 1000 + max(opened.values()) + 3 - (time.monotonic() - start)))
+            for path in paths:
+                self.absent(path)
+            self.check_paused(identity, paths[1])
+            check("D4 rename applied" not in self.logs(identity[1]), "publication during pause")
+            self.report("crashed-writer", worker=actor, block=blocks[actor])
+        else:
+            for path, actor in actors.items():
+                self.worker = self.ids[actor]
+                seen = self.wait_visible_complete(path, SIZE)
+                check(int(seen[2]) == blocks[actor], "published a different block")
+                self.placement(path, SIZE, actor, seen, [e for e in events if e["path"] == self.expected[path][0].path])
+                self.hit(path, SIZE, actor, seen)
+                self.report("verified-hot", worker=actor, block=blocks[actor],
+                            elapsed=time.monotonic() - start)
+        check(self.leader() == identity and not self.sink.attempts, "election or Transfer attempt")
 
     def check_paused(self, identity, path):
         key = "/root/after-pause"
@@ -352,7 +418,9 @@ if __name__ == "__main__":
     with Sandbox() as box, Origin(box) as source:
         t = Failover(box, source, *sys.argv[1:3])
         with t.monitor():
-            if sys.argv[3] == "session":
+            if sys.argv[3] in ("parallel", "exit"):
+                t.parallel(sys.argv[3] == "exit")
+            elif sys.argv[3] == "session":
                 t.session_pause()
             elif sys.argv[3] == "pause":
                 t.journal_pause()

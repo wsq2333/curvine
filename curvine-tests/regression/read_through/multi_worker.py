@@ -166,7 +166,12 @@ workers = [{",".join(workers)}]
         single(events, actor, self.expected[path][0])
         self.worker = self.ids[actor]
         seen = self.wait_visible_complete(path, size)
+        self.placement(path, size, actor, seen, events)
+        return actor, seen
+
+    def placement(self, path, size, actor, seen, events):
         inode, block, wid = seen[1], seen[2], seen[-1]
+        check(str(self.ids[actor]) == wid, "mismatched worker")
         receipt = f"D4 receipt worker={wid} block={block}"
         published = f"D4 published worker={wid} block={block}"
         wait_for(lambda: published in self.logs(actor), 6, "writer not released")
@@ -183,7 +188,6 @@ workers = [{",".join(workers)}]
         check(len(applied) == 1, "unconfirmed block")
         self.report(path, request=req, term=term, worker=wid, inode=inode, block=block,
                     applied=applied, heads=sum(e["method"] == "HEAD" for e in events))
-        return actor, seen
 
     def hit(self, path, size, actor, seen, workers=WORKERS):
         self.worker = self.ids[actor]
