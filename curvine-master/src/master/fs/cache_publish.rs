@@ -384,8 +384,19 @@ impl MasterFilesystem {
         let pending = d
             .journal_writer
             .fill_overdue(Instant::now(), Duration::ZERO);
+        let room = d.journal_writer.allocation_room(|path| {
+            d.fills.as_ref().is_some_and(|t| {
+                t.current.iter().any(|s| {
+                    s.path == path
+                        && t.writers
+                            .get(&s.inode)
+                            .is_some_and(|w| w.lease.strong_count() != 0)
+                })
+            })
+        });
         let t = d.trial()?;
-        if (t.multi && (t.deletion.is_some() || pending))
+        if !room
+            || (t.multi && (t.deletion.is_some() || pending))
             || epoch != t.attempts.epoch
             || v.mount.info().mount_id != t.mount.info().mount_id
             || t.mount.fingerprint() != v.mount.fingerprint()

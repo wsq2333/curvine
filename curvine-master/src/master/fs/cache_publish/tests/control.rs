@@ -824,3 +824,36 @@ fn read_through_only_verified_pause_allows_fresh_client_bypass() {
     fs.fs_dir.write().halt_fill();
     assert_eq!(c.acquire(&request), Err(Why::RtStale));
 }
+
+#[test]
+fn read_through_confirmation_slots_do_not_evict_or_cross_ack() {
+    let (_log, fs, _m) = logged();
+    let d = fs.fs_dir.read();
+    let journal = &d.journal_writer;
+    for name in ["a", "b", "c", "d"] {
+        assert!(journal.expect_fill(name, Some("dst"), 7));
+    }
+    assert!(!journal.expect_fill("e", Some("dst"), 7));
+    assert!(!journal.allocation_room(|_| false));
+    assert!(journal.expect_fill("/cache/.curvine-rt-stage/delete", None, 7));
+    assert!(!journal.expect_fill("another", None, 7));
+    assert!(!journal.expect_fill("a", None, 7));
+    journal
+        .log_delete(&d, "/cache/.curvine-rt-stage/delete", 1)
+        .unwrap();
+    let ops = d.take_entries();
+    let delete = ops
+        .iter()
+        .find(|e| matches!(e, JournalEntry::Delete(_)))
+        .unwrap();
+    journal.applied_fill(delete, 6);
+    assert!(!journal.fill_confirmed("/cache/.curvine-rt-stage/delete", None, 7));
+    journal.applied_fill(delete, 7);
+    journal.applied_fill(delete, 7);
+    assert!(!journal.fill_confirmed("/cache/.curvine-rt-stage/delete", Some("dst"), 7));
+    assert!(journal.fill_confirmed("/cache/.curvine-rt-stage/delete", None, 7));
+    assert!(journal.expect_fill("/cache/.curvine-rt-stage/delete", None, 7));
+    journal.applied_fill(delete, 7);
+    assert!(!journal.fill_confirmed("/cache/.curvine-rt-stage/delete", None, 7));
+    assert!(!journal.allocation_room(|_| false));
+}

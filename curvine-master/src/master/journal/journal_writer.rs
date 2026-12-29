@@ -42,7 +42,7 @@ pub struct JournalWriter {
     #[cfg(all(test, feature = "read-through-poc"))]
     pub(crate) cut: parking_lot::Mutex<Option<bool>>,
     #[cfg(feature = "read-through-poc")]
-    fill: parking_lot::Mutex<Option<PendingFill>>,
+    fill: parking_lot::Mutex<std::collections::HashMap<String, PendingFill>>,
     enable: bool,
     node_id: u64,
     sender: BlockingSender<JournalRecord>,
@@ -78,7 +78,7 @@ impl JournalWriter {
             cut: parking_lot::Mutex::new(None),
             enable: conf.enable,
             #[cfg(feature = "read-through-poc")]
-            fill: parking_lot::Mutex::new(None),
+            fill: Default::default(),
             node_id,
             sender,
             metrics,
@@ -313,21 +313,24 @@ impl JournalWriter {
                 let [block] = entry.blocks.as_slice() else {
                     return err_box!("invalid stage allocation");
                 };
-                let mut slot = self.fill.lock();
+                let mut slots = self.fill.lock();
                 if !matches!(block.locs.as_deref(),Some([l]) if l.worker_id==worker)
-                    || slot.as_ref().is_some_and(|p| !p.applied)
+                    || slots.contains_key(&entry.path)
+                    || !PendingFill::room(slots.values(), false)
                 {
                     return err_box!("unresolved stage operation");
                 }
-                *slot = Some(PendingFill {
-                    src: entry.path.clone(),
-                    dst: None,
-                    term,
-                    op: Some(entry.op_id),
-                    allocation: Some((block.id, worker)),
-                    applied: false,
-                    since: std::time::Instant::now(),
-                });
+                slots.insert(
+                    entry.path.clone(),
+                    PendingFill {
+                        dst: None,
+                        term,
+                        op: Some(entry.op_id),
+                        allocation: Some((block.id, worker)),
+                        applied: false,
+                        since: std::time::Instant::now(),
+                    },
+                );
             }
         }
         self.send(fs_dir, JournalEntry::AddBlock(entry))
@@ -382,8 +385,8 @@ impl JournalWriter {
         };
         #[cfg(feature = "read-through-poc")]
         if self.enable && entry.src.contains("/.curvine-rt-stage/") {
-            if let Some(p) = self.fill.lock().as_mut() {
-                if p.src == entry.src && p.dst.as_ref() == Some(&entry.dst) && p.op.is_none() {
+            if let Some(p) = self.fill.lock().get_mut(&entry.src) {
+                if p.dst.as_ref() == Some(&entry.dst) && p.op.is_none() {
                     p.op = Some(entry.op_id)
                 }
             }
@@ -400,8 +403,8 @@ impl JournalWriter {
         };
         #[cfg(feature = "read-through-poc")]
         if self.enable && entry.path.contains("/.curvine-rt-stage/") {
-            if let Some(p) = self.fill.lock().as_mut() {
-                if p.dst.is_none() && p.src == entry.path && p.op.is_none() {
+            if let Some(p) = self.fill.lock().get_mut(&entry.path) {
+                if p.dst.is_none() && p.allocation.is_none() && p.op.is_none() {
                     p.op = Some(entry.op_id);
                 }
             }
@@ -604,7 +607,6 @@ impl JournalWriter {
 
 #[cfg(feature = "read-through-poc")]
 struct PendingFill {
-    src: String,
     dst: Option<String>,
     term: u64,
     allocation: Option<(i64, u32)>,
@@ -614,38 +616,66 @@ struct PendingFill {
 }
 
 #[cfg(feature = "read-through-poc")]
+impl PendingFill {
+    fn room<'a>(slots: impl Iterator<Item = &'a Self>, delete: bool) -> bool {
+        slots
+            .filter(|p| (p.allocation.is_none() && p.dst.is_none()) == delete)
+            .count()
+            < if delete { 1 } else { 4 }
+    }
+}
+
+#[cfg(feature = "read-through-poc")]
 impl JournalWriter {
-    // One in-flight stage mutation. Delete has no destination.
+    // FsDir serializes reservations. An abandoned allocation can retire only
+    // after apply; an applied rename still belongs to its original observer.
+    pub(crate) fn allocation_room(&self, live: impl Fn(&str) -> bool) -> bool {
+        let mut slots = self.fill.lock();
+        slots.retain(|path, p| p.allocation.is_none() || !p.applied || live(path));
+        PendingFill::room(slots.values(), false)
+    }
+
     pub(crate) fn expect_fill(&self, src: &str, dst: Option<&str>, term: u64) -> bool {
         if !self.enable {
-            return dst.is_some(); // Memory-only publication never receives confirmation.
+            return dst.is_some();
         }
-        let mut slot = self.fill.lock();
-        if slot.as_ref().is_some_and(|p| !p.applied) {
+        let mut slots = self.fill.lock();
+        if let Some(p) = slots.get(src) {
+            if p.allocation.is_none() || !p.applied || p.term != term {
+                return false;
+            }
+        }
+        if (dst.is_none() || !slots.contains_key(src))
+            && !PendingFill::room(slots.values(), dst.is_none())
+        {
             return false;
         }
-        *slot = Some(PendingFill {
-            src: src.into(),
-            dst: dst.map(str::to_owned),
-            term,
-            allocation: None,
-            op: None,
-            applied: false,
-            since: std::time::Instant::now(),
-        });
+        slots.insert(
+            src.into(),
+            PendingFill {
+                dst: dst.map(str::to_owned),
+                term,
+                allocation: None,
+                op: None,
+                applied: false,
+                since: std::time::Instant::now(),
+            },
+        );
         true
     }
+
     pub(crate) fn fill_overdue(&self, now: std::time::Instant, ttl: std::time::Duration) -> bool {
         self.fill
             .lock()
-            .as_ref()
-            .is_some_and(|p| !p.applied && now.saturating_duration_since(p.since) >= ttl)
+            .values()
+            .any(|p| !p.applied && now.saturating_duration_since(p.since) >= ttl)
     }
 
     pub(crate) fn allocation_confirmed(&self, src: &str, term: u64, id: i64, worker: u32) -> bool {
-        self.fill.lock().as_ref().is_some_and(|p| {
-            p.src == src && p.term == term && p.applied && p.allocation == Some((id, worker))
-        })
+        self.fill
+            .lock()
+            .get(src)
+            .is_some_and(|p| p.term == term && p.applied && p.allocation == Some((id, worker)))
     }
 
     pub(crate) fn applied_fill(&self, entry: &JournalEntry, term: u64) {
@@ -663,11 +693,10 @@ impl JournalWriter {
             JournalEntry::Delete(e) => (&e.path, None, e.op_id, None),
             _ => return,
         };
-        if let Some(p) = self.fill.lock().as_mut() {
+        if let Some(p) = self.fill.lock().get_mut(src) {
             if p.allocation == allocation
                 && p.term == term
                 && p.op == Some(op)
-                && &p.src == src
                 && p.dst.as_ref() == dst
             {
                 p.applied = true;
@@ -675,13 +704,14 @@ impl JournalWriter {
         }
     }
     pub(crate) fn fill_confirmed(&self, src: &str, dst: Option<&str>, term: u64) -> bool {
-        self.fill.lock().as_ref().is_some_and(|p| {
-            p.allocation.is_none()
-                && p.src == src
-                && p.dst.as_deref() == dst
-                && p.term == term
-                && p.applied
-        })
+        let mut slots = self.fill.lock();
+        let confirmed = slots.get(src).is_some_and(|p| {
+            p.allocation.is_none() && p.dst.as_deref() == dst && p.term == term && p.applied
+        });
+        if confirmed {
+            slots.remove(src);
+        }
+        confirmed
     }
 }
 
