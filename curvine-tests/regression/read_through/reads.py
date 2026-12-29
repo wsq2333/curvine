@@ -10,6 +10,7 @@ import socketserver
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
 from bootstrap import Trial, terminate
@@ -304,32 +305,37 @@ class Acceptance(Trial):
         self.report(path, visible=visible, stable_samples=True, proxy_bytes=size,
                     direct_bytes=size, confirmations=None, writer_released=None, recovered=None)
 
-    def run(self, index=None, gap_ms=None):
+    @contextmanager
+    def monitor(self):
         with socketserver.TCPServer((HOST, self.ports["transfer"]), Attempt) as sink:
             self.sink = sink
             sink.attempts = 0
             thread = threading.Thread(target=sink.serve_forever)
             thread.start()
             try:
-                # Visibility can precede the canary writer's final Status.
-                # Validate a fresh hit and finish the hint observation window
-                # before testing an otherwise idle writer. Test bursts separately.
-                self.hot(*self.bootstrap())
-                check(not sink.attempts, "unexpected startup Transfer RPC")
-                if gap_ms is not None:
-                    self.back_to_back(gap_ms)
-                    return
-                if index is not None:
-                    self.race(index)
-                    return
-                for size in (0, 1, B - 1, B, B + 1):
-                    self.boundary(size)
-                self.negative()
-                self.controls()
-                self.back_to_back()
+                yield sink
             finally:
                 sink.shutdown()
                 thread.join()
+
+    def run(self, index=None, gap_ms=None):
+        with self.monitor() as sink:
+            # Visibility can precede the canary writer's final Status.
+            # Validate a fresh hit and finish the hint observation window
+            # before testing an otherwise idle writer. Test bursts separately.
+            self.hot(*self.bootstrap())
+            check(not sink.attempts, "unexpected startup Transfer RPC")
+            if gap_ms is not None:
+                self.back_to_back(gap_ms)
+                return
+            if index is not None:
+                self.race(index)
+                return
+            for size in (0, 1, B - 1, B, B + 1):
+                self.boundary(size)
+            self.negative()
+            self.controls()
+            self.back_to_back()
 
 
 if __name__ == "__main__":

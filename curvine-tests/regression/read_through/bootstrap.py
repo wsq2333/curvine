@@ -140,9 +140,10 @@ key_dir = {json.dumps(str(self.box.path(role)))}
             sock.settimeout(0.2)
             return sock.connect_ex((HOST, self.ports[name])) == 0
 
-    def start(self, enabled):
-        deadline = time.monotonic() + 90
-        for role in ("master", "worker"):
+    def start(self, enabled, roles=("master", "worker"), deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + 90
+        for role in roles:
             proc = self.box.start(role, [self.server, "--service", role,
                                          "--conf", self.config(role, enabled)])
 
@@ -151,7 +152,8 @@ key_dir = {json.dumps(str(self.box.path(role)))}
                 return self.listen(role)
 
             wait_for(ready, deadline - time.monotonic(), f"{role} not listening")
-        online = wait_for(lambda: self.call("online", optional=True),
+        online = wait_for(lambda: self.call("online", optional=True,
+                                            timeout=min(12, deadline - time.monotonic())),
                           deadline - time.monotonic(), "registration")
         return int(online[1])
 
@@ -167,9 +169,10 @@ key_dir = {json.dumps(str(self.box.path(role)))}
               f"bad visible file {result}")
         return result
 
-    def wait_visible_complete(self, path, length):
-        return wait_for(lambda: self.visible_complete(path, length), 45,
-                        f"visibility timeout for {path}")
+    def wait_visible_complete(self, path, length, deadline=float("inf")):
+        end = min(time.monotonic() + 45, deadline)
+        return wait_for(lambda: self.visible_complete(path, length, min(12, end - time.monotonic())),
+                        end - time.monotonic(), f"visibility timeout for {path}")
 
     def unchanged(self, path, length, expected):
         check(expected is not None and self.visible_complete(path, length) == expected,
@@ -238,24 +241,30 @@ key_dir = {json.dumps(str(self.box.path(role)))}
         wait_for(lambda: self.listen("data"), 8, "worker endpoint")
         check(self.call("identity", enabled=True) == identity, "mount changed")
         check(self.call("identity", "/control") == identities["/control"], "control mount changed")
+        return self.proxy_canary("ready", time.monotonic() + 8)
+
+    def proxy_canary(self, prefix, deadline):
         size = 65537
-        start = time.monotonic()
         for i in range(9):
-            path = f"/root/ready-{i}"
+            path = f"/root/{prefix}-{i}"
             self.register(path, size)
-            check(self.call("stat", path) == ["absent"], "unexpected target")
+            check(time.monotonic() < deadline, "registration deadline")
+            check(self.call("stat", path, timeout=min(12, deadline - time.monotonic())) == ["absent"],
+                  "unexpected target")
             mark = len(self.source.events)
-            result = self.call("read", path, size, True)
+            result = self.call("read", path, size, True, timeout=min(12, deadline - time.monotonic()))
             single(self.source.events[mark:], "worker" if result[-1] != "0" else "sdk",
                    self.expected[path][0])
             if result == ["read", str(size), str(size)]:
-                check(time.monotonic() - start < 8, "registration window exceeded")
-                visible = self.wait_visible_complete(path, size)
+                check(time.monotonic() < deadline, "registration window exceeded")
+                visible = self.wait_visible_complete(path, size, deadline)
                 print("READY", visible, flush=True)
                 return path, size, visible
             # The ordinary heartbeat may precede the first private registration.
             check(result == ["read", str(size), "0"], "partial proxy")
-            print("registration pending, direct canary", i, flush=True)
+            check(self.call("stat", path, timeout=min(12, deadline - time.monotonic())) == ["absent"],
+                  "bypass published a file")
+            print("registration pending, direct canary", path, flush=True)
             time.sleep(0.5)
         raise TimeoutError("readiness requires proxied bytes")
 

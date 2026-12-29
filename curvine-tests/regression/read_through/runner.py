@@ -91,6 +91,17 @@ class Sandbox:
         self.children[role] = process
         return process
 
+    def stop_clean(self, role):
+        # Leave timed-out processes registered for Sandbox teardown. A kill
+        # during teardown must never count as a successful clean stop.
+        proc = self.children[role]
+        check(proc.poll() is None, f"{role} exited before SIGTERM")
+        proc.terminate()
+        code = proc.wait(timeout=30)
+        check(code == 0, f"{role} exited with status {code}")
+        self.stop(role)
+        return proc.pid
+
     def stop(self, role):
         proc = self.children[role]
         if proc.poll() is None:
