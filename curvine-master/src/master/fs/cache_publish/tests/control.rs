@@ -661,3 +661,79 @@ fn read_through_reconcile_requires_exact_rename_without_status() {
         );
     }
 }
+
+#[test]
+fn read_through_unissued_deadline_releases_only_the_attempt() {
+    for first in [true, false] {
+        let (mut log, fs, m) = logged();
+        let mut c = cluster_control(&fs, &m);
+        let q = prepared_request(&mut c, &fs, &m, 1);
+        let ordinary = 16 << 20;
+        let reserve = || {
+            let mut wm = fs.worker_manager.write();
+            let w = wm.worker_map.workers.get_mut(&1).unwrap();
+            w.schedule_bytes(ordinary);
+            w.bind_scheduled_block(99, ordinary);
+        };
+        if first {
+            reserve();
+            c.admission_clock = Some(Box::new(|until| until));
+            assert_eq!(c.dispatch(WorkerMaster, &q), Err(Why::RtStale));
+            c.admission_clock = None;
+        } else {
+            assert_eq!(
+                c.dispatch(WorkerMaster, &q).unwrap().prepare_pending,
+                Some(true)
+            );
+            reserve();
+            c.expire_write();
+            c.reconcile();
+        }
+        log.apply(&fs);
+        c.reconcile();
+        assert_eq!(c.dispatch(WorkerMaster, &q), Err(Why::RtStale));
+        assert!(fs.file_status("/cache/1").is_err());
+        {
+            let wm = fs.worker_manager.read();
+            let w = wm.get_worker(1).unwrap();
+            assert_eq!(w.scheduled_blocks[&99].1, ordinary);
+            assert_eq!(w.scheduled_bytes, ordinary + m.block_size());
+            for id in 2..=4 {
+                assert_eq!(wm.get_worker(id).unwrap().scheduled_bytes, 0);
+            }
+        }
+        let next = prepared_request(&mut c, &fs, &m, 2);
+        assert_eq!(
+            c.dispatch(WorkerMaster, &next).unwrap().prepare_pending,
+            Some(true)
+        );
+    }
+}
+
+#[test]
+fn read_through_lost_writable_response_still_pins_writer() {
+    let (mut log, fs, m) = logged();
+    let mut c = cluster_control(&fs, &m);
+    let q = prepared_request(&mut c, &fs, &m, 1);
+    c.dispatch(WorkerMaster, &q).unwrap();
+    log.apply(&fs);
+    let ready = c.dispatch(WorkerMaster, &q).unwrap();
+    assert!(ready.block.is_some());
+    assert_eq!(c.dispatch(WorkerMaster, &q).unwrap().block, ready.block);
+    c.expire_write();
+    assert_eq!(c.dispatch(WorkerMaster, &q), Err(Why::RtStale));
+    c.reconcile();
+    let next = prepared_request(&mut c, &fs, &m, 2);
+    assert_eq!(c.dispatch(WorkerMaster, &next), Err(Why::RtBusy));
+    let cancel = RtControl {
+        op: RtAbandonPrepare as i32,
+        verified: None,
+        ..q
+    };
+    c.dispatch(WorkerMaster, &cancel).unwrap();
+    c.dispatch(WorkerMaster, &cancel).unwrap();
+    assert_eq!(
+        c.dispatch(WorkerMaster, &next).unwrap().prepare_pending,
+        Some(true)
+    );
+}

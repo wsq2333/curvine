@@ -58,6 +58,7 @@ struct Prepared {
     block: ExtendedBlockProto,
     until: Instant,
     receipt: Option<RtReceipt>,
+    write_granted: bool,
 }
 
 struct Done {
@@ -263,7 +264,10 @@ impl Control {
             if a.ticket != q.ticket {
                 return Err(Why::RtBusy);
             }
-            self.fs.fill_phase(&a.attempt).map_err(|_| Why::RtStale)?;
+            if self.fs.fill_phase(&a.attempt).is_err() {
+                self.revoke_unissued();
+                return Err(Why::RtStale);
+            }
         } else {
             if self.done.len() >= MAX {
                 return Err(Why::RtBusy);
@@ -295,20 +299,25 @@ impl Control {
                 block: ProtoUtils::extend_block_to_pb(located.block),
                 until,
                 receipt: None,
+                write_granted: false,
             });
         }
-        let a = self.active.as_ref().ok_or(Why::RtStale)?;
+        let a = self.active.as_mut().ok_or(Why::RtStale)?;
         let mut reply = ok();
-        if !self
-            .fs
-            .allocation_ready(&a.attempt, a.block.id)
-            .map_err(|_| Why::RtStale)?
-        {
+        let ready = self.fs.allocation_ready(&a.attempt, a.block.id);
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = self
+            .admission_clock
+            .as_ref()
+            .map_or(now, |clock| clock(a.until));
+        if ready.is_err() || (self.registry.is_some() && now >= a.until) {
+            self.revoke_unissued();
+            return Err(Why::RtStale);
+        }
+        if matches!(ready, Ok(false)) {
             reply.prepare_pending = Some(true);
             return Ok(reply);
-        }
-        if self.registry.is_some() && Instant::now() >= a.until {
-            return Err(Why::RtStale);
         }
         #[cfg(feature = "fault-injection")]
         if self.registry.is_some() {
@@ -328,6 +337,12 @@ impl Control {
             context: { "block_id" => a.block.id, "pid" => std::process::id() as i64 },
             }
         }
+        // Sending a reply can fail after delivery. Never reset this bit.
+        if self.registry.is_some() && Instant::now() >= a.until {
+            self.revoke_unissued();
+            return Err(Why::RtStale);
+        }
+        a.write_granted = true;
         reply.block = Some(a.block.clone());
         reply.attempt = Some(a.attempt.id().into());
         reply.remaining_ms = Some(
@@ -496,14 +511,30 @@ impl Control {
         Ok(publication(result))
     }
 
-    // Serialized with Commit and Status by the listener. Never retire on
+    // Only called under the listener lock, after validating the original
+    // ticket or from the sweep of this exact active attempt.
+    fn revoke_unissued(&mut self) {
+        let Some(a) = &self.active else { return };
+        if self.registry.is_some()
+            && !a.write_granted
+            && a.receipt.is_none()
+            && self.fs.abort_unissued(&a.attempt).unwrap_or(false)
+        {
+            self.grants.finish(&a.ticket);
+            self.retire(Pub::RtStaleResult);
+        }
+    }
+
+    // Serialized with Commit and Status by the listener. Never retire a writer on
     // expiry, a missing replica, or the local pre-application of a rename.
     pub(crate) fn reconcile(&mut self) {
         if self.registry.is_none() {
             return;
         }
         let Some(a) = &self.active else { return };
-        if a.receipt.is_some() {
+        if !a.write_granted && Instant::now() >= a.until {
+            self.revoke_unissued();
+        } else if a.receipt.is_some() {
             match self.fs.confirm_publication(&a.attempt) {
                 Ok(Publication::Published) => self.retire(Pub::RtPublished),
                 Ok(Publication::Unknown) => {}

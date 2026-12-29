@@ -588,6 +588,24 @@ impl MasterFilesystem {
         Ok(self.fs_dir.write().trial()?.attempts.abort(a))
     }
 
+    pub(in crate::master) fn abort_unissued(&self, a: &Attempt) -> FsResult<bool> {
+        let mut d = self.fs_dir.write();
+        let epoch = self.fill_epoch(&d)?;
+        let t = d.trial()?;
+        if !t.multi
+            || t.attempts.epoch != epoch
+            || t.attempts.generation() != a.object.generation()
+            || !t
+                .current
+                .as_ref()
+                .is_some_and(|s| s.marker.attempt == a.id && s.sealed.is_none())
+        {
+            return Ok(false);
+        }
+        // abort checks ownership even if the internal grant has expired.
+        Ok(t.attempts.abort(a))
+    }
+
     pub fn sweep_stages(&self, cursor: Option<String>, limit: usize) -> FsResult<Sweep> {
         self.sweep_at(cursor, limit, LocalTime::mills() as i64)
     }
