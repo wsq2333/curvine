@@ -45,6 +45,7 @@ struct StageWriter {
     lease: Weak<()>,
 }
 pub(crate) struct Trial {
+    multi: bool,
     mount: EligibleMount,
     attempts: Attempts,
     staging: String,
@@ -158,6 +159,7 @@ impl MasterFilesystem {
             .ok_or_else(stale)?;
         let mount = cfg.resolve(&info, &self.conf).map_err(|_| stale())?;
         self.install_fill_trial(mount.clone(), 1, ttl, TrialState::Running)?;
+        self.fs_dir.write().trial()?.multi = cfg.topology.is_some();
         Ok(mount)
     }
 
@@ -211,6 +213,7 @@ impl MasterFilesystem {
             None => None,
         };
         d.fills = Some(Box::new(Trial {
+            multi: false,
             mount,
             attempts,
             staging,
@@ -353,6 +356,15 @@ impl FsDir {
             return err_ext!(FsError::file_not_found(inp.path()));
         }
         Ok(())
+    }
+    /// Derive the target solely from the guarded, internal writer record.
+    pub(super) fn fill_target(&self, id: i64) -> FsResult<Option<(u32, String)>> {
+        let t = self.fills.as_ref().ok_or_else(stale)?;
+        if !t.multi {
+            return Ok(None);
+        }
+        let w = t.writers.get(&id).ok_or_else(stale)?;
+        Ok(Some((w.worker, w.session.clone())))
     }
     pub(super) fn allocating_stage(&self, path: &str, id: i64) -> bool {
         self.fills
@@ -1069,7 +1081,7 @@ impl MasterFilesystem {
         {
             let wm = self.worker_manager.read();
             live(&wm, a)?;
-            if wm.worker_map.workers.len() != 1
+            if (!d.trial()?.multi && wm.worker_map.workers.len() != 1)
                 || !matches!(
                     f.storage_policy.storage_type,
                     StorageType::Disk | StorageType::Ssd | StorageType::Hdd

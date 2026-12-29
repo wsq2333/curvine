@@ -2351,7 +2351,48 @@ impl MasterFilesystem {
         let block_size = file.block_size as i64;
         #[cfg(feature = "read-through-poc")]
         let staging = fs_dir.allocating_stage(path, file.id).then_some(file.id);
-        let choose_workers = self.choose_worker_for_file(file, client_addr, exclude_workers)?;
+        #[cfg(feature = "read-through-poc")]
+        let target = match staging
+            .map(|id| fs_dir.fill_target(id))
+            .transpose()?
+            .flatten()
+        {
+            // The namespace guard pins this fresh inode and its sequence until
+            // acquire_new_block. Check the returned ID before granting access.
+            Some((id, session)) => Some((
+                id,
+                session,
+                InodeId::create_block_id(file.id, i64::from(file.next_seq))?,
+            )),
+            None => None,
+        };
+        #[cfg(feature = "read-through-poc")]
+        let chosen = if let Some((id, session, block)) = &target {
+            let ctx = ChooseContext::with_block(
+                Self::validate_add_block(file, &client_addr, None)?,
+                vec![],
+            );
+            Some(
+                self.worker_manager
+                    .write()
+                    .reserve_fill(*id, session, *block, ctx)?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(feature = "read-through-poc"))]
+        let chosen = None;
+        let choose_workers = match chosen {
+            Some(v) => v,
+            None => self.choose_worker_for_file(file, client_addr, exclude_workers)?,
+        };
+        #[cfg(feature = "read-through-poc")]
+        let same_owner = |wm: &WorkerManager| {
+            target.as_ref().is_none_or(|(id, s, _)| {
+                wm.get_worker(*id)
+                    .is_some_and(|w| w.is_live() && w.worker_session_id == *s)
+            })
+        };
         let has_spdk = {
             let wm = self.worker_manager.read();
             wm.workers_have_spdk(&choose_workers)
@@ -2370,11 +2411,14 @@ impl MasterFilesystem {
                             stored => {
                                 if let Ok(Some(InodeView::File(f))) = stored {
                                     if let [b] = f.blocks.as_slice() {
-                                        self.worker_manager.write().bind_scheduled_blocks(
-                                            &choose_workers,
-                                            b.id,
-                                            block_size,
-                                        );
+                                        let mut wm = self.worker_manager.write();
+                                        if target.is_none() {
+                                            wm.bind_scheduled_blocks(
+                                                &choose_workers,
+                                                b.id,
+                                                block_size,
+                                            );
+                                        }
                                     }
                                 }
                                 fs_dir.halt_fill();
@@ -2382,16 +2426,35 @@ impl MasterFilesystem {
                             }
                         }
                     }
-                    self.worker_manager
-                        .write()
-                        .unschedule_chosen_workers(&choose_workers, block_size);
+                    let mut wm = self.worker_manager.write();
+                    #[cfg(feature = "read-through-poc")]
+                    if let Some((id, _, block)) = &target {
+                        if same_owner(&wm) {
+                            wm.settle_committed_blocks(&[(*block, 0, *id)]);
+                        } else {
+                            fs_dir.halt_fill();
+                        }
+                        return Err(e);
+                    }
+                    wm.unschedule_chosen_workers(&choose_workers, block_size);
                     return Err(e);
                 }
             };
         {
             let mut wm = self.worker_manager.write();
+            #[cfg(feature = "read-through-poc")]
+            if !same_owner(&wm) || target.as_ref().is_some_and(|(_, _, id)| *id != block.id) {
+                fs_dir.halt_fill();
+                return Err(FsError::common("read-through allocation changed"));
+            }
             wm.settle_committed_blocks(&settle_blocks);
-            wm.bind_scheduled_blocks(&choose_workers, block.id, block_size);
+            #[cfg(feature = "read-through-poc")]
+            let prebound = target.is_some();
+            #[cfg(not(feature = "read-through-poc"))]
+            let prebound = false;
+            if !prebound {
+                wm.bind_scheduled_blocks(&choose_workers, block.id, block_size);
+            }
         }
         let located = LocatedBlock {
             block,

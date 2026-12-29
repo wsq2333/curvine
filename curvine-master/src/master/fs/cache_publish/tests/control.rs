@@ -295,3 +295,82 @@ fn read_through_registration_never_transfers_writer() {
     restarted.dispatch(WorkerMaster, &message()).unwrap();
     assert!(restarted.dispatch(WorkerMaster, &other).is_err());
 }
+
+fn multi_workers(fs: &MasterFilesystem) {
+    fs.fs_dir.write().trial().unwrap().multi = true;
+    for id in 1..=4 {
+        worker_on(fs, id);
+        let mut wm = fs.worker_manager.write();
+        let w = wm.worker_map.workers.get_mut(&id).unwrap();
+        w.address.ip_addr = "127.0.0.1".into();
+        w.address.rpc_port = 9000 + id;
+        w.storage_map.insert(
+            "test".into(),
+            curvine_model::StorageInfo {
+                available: 1 << 30,
+                capacity: 1 << 30,
+                storage_type: StorageType::Ssd,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[test]
+fn read_through_target_only_reserves_the_claimed_worker() {
+    let (fs, m) = setup();
+    multi_workers(&fs);
+    let (v, q) = read_request(&fs, &m, 1, 42, 3, "s");
+    let a = fs.claim_fill(&v, &q).unwrap();
+    let receipt = allocate(&fs, &a);
+    assert_eq!(receipt.worker, 3);
+    let wm = fs.worker_manager.read();
+    for id in 1..=4 {
+        assert_eq!(
+            wm.get_worker(id).unwrap().scheduled_bytes,
+            if id == 3 { m.block_size() } else { 0 }
+        );
+    }
+}
+#[test]
+fn read_through_target_losing_capacity_never_redirects() {
+    let (fs, m) = setup();
+    multi_workers(&fs);
+    let a = claim(&fs, &m, 1);
+    fs.begin_stage(&a).unwrap();
+    fs.worker_manager
+        .write()
+        .worker_map
+        .workers
+        .get_mut(&1)
+        .unwrap()
+        .storage_map
+        .get_mut("test")
+        .unwrap()
+        .failed = true;
+    assert!(fs.allocate_stage_block(&a).is_err());
+    assert!(fs
+        .worker_manager
+        .read()
+        .worker_map
+        .workers
+        .values()
+        .all(|w| w.scheduled_bytes == 0));
+}
+
+#[test]
+fn read_through_early_reclaim_never_rebinds_another_credit() {
+    let (fs, m) = setup();
+    multi_workers(&fs);
+    let a = claim(&fs, &m, 1);
+    let b = allocate(&fs, &a);
+    let mut wm = fs.worker_manager.write();
+    let w = wm.worker_map.workers.get_mut(&1).unwrap();
+    assert_eq!(w.scheduled_blocks[&b.block].1, m.block_size());
+    w.expire_scheduled_bytes(u64::MAX, 1);
+    w.schedule_bytes(4096);
+    w.bind_scheduled_block(99, 4096);
+    w.settle_scheduled_block(b.block, 0);
+    assert_eq!(w.scheduled_bytes, 4096);
+    assert_eq!(w.scheduled_blocks[&99].1, 4096);
+}

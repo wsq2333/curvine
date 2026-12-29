@@ -351,6 +351,62 @@ impl WorkerManager {
         Ok(cmds)
     }
 
+    /// Read-only candidate check; never advance the ordinary placement cursor.
+    #[cfg(feature = "read-through-poc")]
+    pub(crate) fn fill_candidate(
+        &self,
+        id: u32,
+        session: &str,
+        policy: StorageType,
+        size: i64,
+    ) -> Option<&WorkerInfo> {
+        let w = self.get_worker(id)?;
+        if size <= 0
+            || session.is_empty()
+            || w.worker_session_id != session
+            || !w.can_allocate(size)
+            || self.workers_have_spdk(std::slice::from_ref(&w.address))
+        {
+            return None;
+        }
+        w.storage_map
+            .values()
+            .any(|s| {
+                !s.failed
+                    && matches!(s.storage_type, StorageType::Ssd | StorageType::Hdd)
+                    && (policy == StorageType::Disk || policy == s.storage_type)
+                    && s.available.saturating_sub(w.scheduled_bytes) >= size
+            })
+            .then_some(w)
+    }
+
+    #[cfg(feature = "read-through-poc")]
+    pub(crate) fn reserve_fill(
+        &mut self,
+        id: u32,
+        session: &str,
+        block: i64,
+        ctx: ChooseContext,
+    ) -> CommonResult<Vec<WorkerAddress>> {
+        self.expire_scheduled_bytes();
+        if ctx.replicas != 1 || !ctx.exclude_workers.is_empty() {
+            return err_box!("invalid fill placement");
+        }
+        let Some(w) =
+            self.fill_candidate(id, session, ctx.storage_policy.storage_type, ctx.block_size)
+        else {
+            return err_box!("fill target unavailable");
+        };
+        if w.scheduled_blocks.contains_key(&block) {
+            return err_box!("duplicate fill reservation");
+        }
+        let workers = vec![w.address.clone()];
+        // No anonymous fill credit is visible to a racing heartbeat.
+        self.schedule_chosen_workers(&workers, ctx.block_size);
+        self.bind_scheduled_blocks(&workers, block, ctx.block_size);
+        Ok(workers)
+    }
+
     pub fn choose_worker(&mut self, ctx: ChooseContext) -> CommonResult<Vec<WorkerAddress>> {
         self.expire_scheduled_bytes();
         let replicas = ctx.replicas;
