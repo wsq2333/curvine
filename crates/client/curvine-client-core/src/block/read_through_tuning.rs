@@ -37,6 +37,11 @@ impl Tuning {
         Arc::clone(&self.0.read().unwrap().limits)
     }
 
+    /// Serialize short, synchronous resource reservations with a resize.
+    pub fn with_limits<T>(&self, reserve: impl FnOnce(&Limits) -> T) -> T {
+        reserve(&self.0.read().unwrap().limits)
+    }
+
     pub fn watch(cfg: &PocConfig) -> Self {
         let (Some(path), Some(t)) = (cfg.tuning_file.clone(), cfg.topology.as_ref()) else {
             return Self::default();

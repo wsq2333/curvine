@@ -211,6 +211,8 @@ pub async fn serve_one<R: Reader, G, F: Future<Output = Result<Authorized<R, G>,
     let id = req.req_id();
     let cap = cmd.size;
     let Some(_permits) = budget.try_enter(cap) else {
+        #[cfg(feature = "read-through-poc")]
+        curvine_client_core::block::read_through_metrics::event("read_budget_full");
         return reject(io, &req, 0, Outcome::RtBusy, limit()).await;
     };
     let mut obj = match timeout_at(limit(), claim(ticket)).await? {

@@ -13,8 +13,10 @@
 // limitations under the License.
 
 //! Single-producer trial. Losing even one frame ends the fill.
+use super::{Charge, Usage};
 use bytes::Bytes;
 use curvine_client_core::block::read_through_metrics as rt;
+use curvine_client_core::block::read_through_tuning::Tuning;
 use curvine_error::{FsError, FsResult};
 use curvine_io::DataSlice;
 use curvine_proto::READ_THROUGH_MAX_FRAME;
@@ -22,49 +24,58 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::mpsc;
 
 mod disk;
 
+#[cfg(test)]
 const SLOTS: usize = 4;
+#[cfg(test)]
 const CAPACITY: usize = 4 << 20;
 
+#[derive(Default)]
 pub struct FillBudget {
-    writer: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
+    writer: Usage,
+    bytes: Usage,
+    tuning: Tuning,
     peak: AtomicUsize,
 }
 
-impl Default for FillBudget {
-    fn default() -> Self {
+impl FillBudget {
+    pub(super) fn tuned(tuning: Tuning) -> Self {
         Self {
-            writer: Arc::new(Semaphore::new(1)),
-            bytes: Arc::new(Semaphore::new(CAPACITY)),
-            peak: AtomicUsize::new(0),
+            tuning,
+            ..Default::default()
         }
     }
-}
-
-impl FillBudget {
+    pub(super) fn report(&self) {
+        rt::gauge("worker_active_writers", self.writer.used());
+        rt::gauge("worker_fill_bytes", self.in_use());
+        rt::gauge("worker_peak_fill_bytes", self.peak_bytes());
+    }
     pub fn peak_bytes(&self) -> usize {
         self.peak.load(Ordering::Relaxed)
     }
 
     pub fn in_use(&self) -> usize {
-        CAPACITY - self.bytes.available_permits()
+        self.bytes.used()
     }
 
     pub(super) fn try_start(self: &Arc<Self>, length: i64) -> Option<(Producer, Fill)> {
         if length <= 0 {
             return None;
         }
-        let writer = self
-            .writer
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| rt::event("writer_full"))
-            .ok()?;
-        let (tx, rx) = mpsc::channel(SLOTS);
+        let (writer, slots) = self.tuning.with_limits(|limits| {
+            if limits.pause_new {
+                return None;
+            }
+            let writer = self.writer.reserve(1, limits.worker_writers).or_else(|| {
+                rt::event("writer_full");
+                None
+            })?;
+            Some((writer, limits.queue_frames))
+        })?;
+        let (tx, rx) = mpsc::channel(slots);
         Some((
             Producer {
                 tx,
@@ -83,7 +94,7 @@ struct Chunk {
     offset: i64,
     data: Bytes,
     eof: bool,
-    _bytes: OwnedSemaphorePermit,
+    _bytes: Charge,
 }
 
 pub(super) struct Producer {
@@ -112,11 +123,12 @@ impl Producer {
             .ok()?;
         let bytes = self
             .budget
-            .bytes
-            .clone()
-            .try_acquire_many_owned(data.len() as u32)
-            .map_err(|_| rt::event("buffer_full"))
-            .ok()?;
+            .tuning
+            .with_limits(|limits| self.budget.bytes.reserve(data.len(), limits.fill_mib << 20))
+            .or_else(|| {
+                rt::event("buffer_full");
+                None
+            })?;
         self.budget
             .peak
             .fetch_max(self.budget.in_use(), Ordering::Relaxed);
@@ -148,7 +160,7 @@ impl Pending {
 pub struct Fill {
     rx: Option<mpsc::Receiver<Chunk>>,
     length: i64,
-    _writer: OwnedSemaphorePermit,
+    _writer: Charge,
 }
 
 impl Fill {

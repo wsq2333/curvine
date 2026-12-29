@@ -26,7 +26,7 @@ use curvine_client_core::block::{
     read_through_control::{binding, MasterPeers, Peer, IDLE, LIFE},
 };
 use curvine_config::read_through::{EligibleMount, PocConfig, ReadObject};
-use curvine_proto::{ReadThroughOutcome as Why, RtOp, READ_THROUGH_MAX_FRAME};
+use curvine_proto::{ReadThroughOutcome as Why, RtOp};
 use curvine_rpc::{
     handler::RpcFrame,
     read_through_auth::{Key, Pair},
@@ -215,16 +215,18 @@ pub async fn listen(
     };
     let listener = TcpListener::bind(addr).await?;
     let tuning = Tuning::watch(cfg);
-    let bytes = 8 * READ_THROUGH_MAX_FRAME as usize;
-    let budget = Arc::new(ReadBudget::new(8, bytes).ok_or_else(invalid)?);
+    let bytes = 256 << 20;
+    let budget = Arc::new(ReadBudget::new(128, bytes).ok_or_else(invalid)?);
+    let mut reads = EndpointBudget::new(budget, 128, bytes).ok_or_else(invalid)?;
+    reads.tuning = Some(tuning.clone());
     let svc = Arc::new(Service {
         mount,
         store,
         session,
         peers,
         key,
-        reads: EndpointBudget::new(budget, 8, bytes).ok_or_else(invalid)?,
-        fills: Arc::default(),
+        reads,
+        fills: Arc::new(FillBudget::tuned(tuning.clone())),
     });
     let mut view = svc.register(None).await?;
     if view.is_none() {
@@ -233,7 +235,8 @@ pub async fn listen(
     tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
         let mut retry = 1;
-        // Reuse this listener, read budget and sole writer across registrations.
+        let mut sample = tokio::time::interval(Duration::from_secs(1));
+        // Reuse this listener and both budgets across registrations.
         // Keep one refresh future across accepts so traffic cannot starve it.
         'serve: loop {
             let delay = if view.is_some() { 5 } else { retry };
@@ -264,6 +267,13 @@ pub async fn listen(
                             }
                         }
                         break;
+                    }
+                    _ = sample.tick() => {
+                        use curvine_client_core::block::read_through_metrics as rt;
+                        svc.fills.report();
+                        let load=svc.reads.worker.load();
+                        rt::gauge("worker_reads_used",load.sessions);
+                        rt::gauge("worker_read_bytes",load.bytes);
                     }
                     _ = tasks.join_next(), if !tasks.is_empty() => {},
                     result = listener.accept(), if view.is_some() && tasks.len() < tuning.get().worker_connections => {

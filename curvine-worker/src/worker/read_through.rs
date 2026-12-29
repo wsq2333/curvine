@@ -33,57 +33,93 @@ impl LoadMeter {
 }
 
 use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+/// Outstanding reservations stay in the same counter across every resize.
+/// A lower ceiling blocks new reservations but never revokes an old one.
+#[derive(Default)]
+struct Usage(Arc<AtomicUsize>);
+struct Charge(Arc<AtomicUsize>, usize);
+impl Usage {
+    fn reserve(&self, amount: usize, limit: usize) -> Option<Charge> {
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(amount).filter(|total| *total <= limit)
+            })
+            .ok()?;
+        Some(Charge(self.0.clone(), amount))
+    }
+    fn used(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
 
-/// Separate foreground budget, never borrows transfer execution slots.
-/// The byte budget covers outstanding frames, not whole objects.
+/// Foreground frames do not borrow transfer slots or fill bytes.
 pub struct ReadBudget {
-    sessions: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
-    load: Arc<LoadMeter>,
+    sessions: Usage,
+    bytes: Usage,
+    max_sessions: usize,
+    max_bytes: usize,
 }
 pub struct Permit {
-    _session: OwnedSemaphorePermit,
-    _bytes: OwnedSemaphorePermit,
-    size: usize,
-    load: Arc<LoadMeter>,
-}
-impl Drop for Permit {
-    fn drop(&mut self) {
-        self.load.bytes.fetch_sub(self.size, Ordering::Relaxed);
-        self.load.sessions.fetch_sub(1, Ordering::Relaxed);
-    }
+    _session: Charge,
+    _bytes: Charge,
 }
 impl ReadBudget {
     pub fn new(sessions: usize, bytes: usize) -> Option<Self> {
-        if sessions == 0 || bytes == 0 || sessions.max(bytes) > Semaphore::MAX_PERMITS {
+        if sessions == 0 || bytes == 0 || sessions.max(bytes) > tokio::sync::Semaphore::MAX_PERMITS
+        {
             return None;
         }
         Some(Self {
-            sessions: Arc::new(Semaphore::new(sessions)),
-            bytes: Arc::new(Semaphore::new(bytes)),
-            load: Arc::default(),
+            sessions: Usage::default(),
+            bytes: Usage::default(),
+            max_sessions: sessions,
+            max_bytes: bytes,
         })
     }
     pub fn load(&self) -> ReadLoad {
-        self.load
-            .snapshot(self.sessions.available_permits() == 0 || self.bytes.available_permits() == 0)
+        let sessions = self.sessions.used();
+        let bytes = self.bytes.used();
+        ReadLoad {
+            sessions,
+            bytes,
+            full: sessions >= self.max_sessions || bytes >= self.max_bytes,
+        }
     }
     pub fn try_enter(&self, size: u32) -> Option<Permit> {
+        self.enter(size, self.max_sessions, self.max_bytes)
+    }
+    fn enter(&self, size: u32, sessions: usize, bytes: usize) -> Option<Permit> {
         if !(1..=curvine_proto::READ_THROUGH_MAX_FRAME).contains(&size) {
             return None;
         }
-        let session = self.sessions.clone().try_acquire_owned().ok()?;
-        let bytes = self.bytes.clone().try_acquire_many_owned(size).ok()?;
-        self.load.sessions.fetch_add(1, Ordering::Relaxed);
-        self.load.bytes.fetch_add(size as usize, Ordering::Relaxed);
         Some(Permit {
-            _session: session,
-            _bytes: bytes,
-            size: size as usize,
-            load: self.load.clone(),
+            _session: self.sessions.reserve(1, sessions.min(self.max_sessions))?,
+            _bytes: self
+                .bytes
+                .reserve(size as usize, bytes.min(self.max_bytes))?,
         })
     }
+}
+
+#[test]
+fn read_through_shrink_does_not_recreate_capacity() {
+    let b = ReadBudget::new(32, 128).unwrap();
+    let a = b.enter(64, 2, 128).unwrap();
+    let c = b.enter(64, 2, 128).unwrap();
+    assert!(b.enter(1, 1, 32).is_none());
+    drop(a);
+    assert!(b.enter(1, 2, 32).is_none());
+    assert_eq!(b.load().sessions, 1);
+    drop(c);
+    let d = b.enter(32, 1, 32).unwrap();
+    assert!(b.enter(1, 1, 32).is_none());
+    drop(d);
+    assert_eq!(b.load().bytes, 0);
 }
 
 #[test]
@@ -104,6 +140,8 @@ fn read_through_admission_rolls_back_partial_reservations() {
 pub struct EndpointBudget {
     worker: Arc<ReadBudget>,
     endpoint: ReadBudget,
+    #[cfg(feature = "read-through-poc")]
+    tuning: Option<curvine_client_core::block::read_through_tuning::Tuning>,
 }
 
 impl EndpointBudget {
@@ -111,10 +149,22 @@ impl EndpointBudget {
         Some(Self {
             worker,
             endpoint: ReadBudget::new(sessions, bytes)?,
+            #[cfg(feature = "read-through-poc")]
+            tuning: None,
         })
     }
 
     pub fn try_enter(&self, size: u32) -> Option<(Permit, Permit)> {
+        #[cfg(feature = "read-through-poc")]
+        if let Some(tuning) = &self.tuning {
+            return tuning.with_limits(|c| {
+                let enter = |b: &ReadBudget| b.enter(size, c.worker_reads, c.read_mib << 20);
+                if c.pause_new {
+                    return None;
+                }
+                Some((enter(&self.worker)?, enter(&self.endpoint)?))
+            });
+        }
         Some((self.worker.try_enter(size)?, self.endpoint.try_enter(size)?))
     }
 }
