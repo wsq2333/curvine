@@ -59,3 +59,5 @@ pub mod read_through;
 pub mod read_through_control;
 #[cfg(feature = "read-through-poc")]
 pub mod read_through_metrics;
+#[cfg(feature = "read-through-poc")]
+pub mod read_through_tuning;

@@ -26,6 +26,7 @@ use crate::master::fs::{
 };
 use curvine_client_core::block::read_through_control::{IDLE, LIFE};
 use curvine_client_core::block::read_through_metrics as rt;
+use curvine_client_core::block::read_through_tuning::Tuning;
 use curvine_config::read_through::{EligibleMount, PocConfig};
 use curvine_error::FsError;
 use curvine_fs_api::RpcCode;
@@ -729,6 +730,7 @@ fn publication(p: Pub) -> RtResponse {
 }
 
 struct ListenerState {
+    tuning: Tuning,
     fs: MasterFilesystem,
     cfg: Option<PocConfig>,
     epoch: Option<Epoch>,
@@ -972,6 +974,7 @@ pub(crate) async fn listen_cluster(
     serve_state(
         (TcpListener::bind(addr).await?, Arc::new(keys)),
         ListenerState {
+            tuning: Tuning::watch(&cfg),
             fs,
             cfg: Some(cfg),
             epoch: None,
@@ -1006,6 +1009,7 @@ fn serve((listener, keys): Endpoint, state: Control, stop: oneshot::Receiver<()>
     serve_state(
         (listener, keys),
         ListenerState {
+            tuning: Tuning::default(),
             fs: state.fs.clone(),
             cfg: None,
             epoch: None,
@@ -1017,6 +1021,7 @@ fn serve((listener, keys): Endpoint, state: Control, stop: oneshot::Receiver<()>
     );
 }
 fn serve_state((listener, keys): Endpoint, state: ListenerState, mut stop: oneshot::Receiver<()>) {
+    let tuning = state.tuning.clone();
     let state = Arc::new(Mutex::new(state));
     tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
@@ -1031,7 +1036,7 @@ fn serve_state((listener, keys): Endpoint, state: ListenerState, mut stop: onesh
             let copy=state.clone();
             let _=tokio::task::spawn_blocking(move||copy.lock().sweep()).await;
             },
-            io=listener.accept(),if tasks.len()<64=>{
+            io=listener.accept(),if tasks.len()<tuning.get().master_connections=>{
             let Ok((sock,_))=io else{break};
             let (s,k)=(state.clone(),keys.clone());
             tasks.spawn(async move{let _=timeout(IDLE,handle(sock,k,s)).await;});

@@ -45,7 +45,8 @@ impl Listeners {
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         let addr = |n: usize| -> SocketAddr { sockets[n].local_addr().unwrap() };
-        let cfg = PocConfig {
+        PocConfig {
+            tuning_file: None,
             topology: None,
             mount_id: 9,
             root: "/cache".into(),
@@ -55,8 +56,7 @@ impl Listeners {
             master_addr: addr(0),
             worker_addr: addr(1),
             key_dir,
-        };
-        cfg
+        }
     }
     async fn with_control(t: &Trial, control: Control) -> Self {
         let cfg = Self::config(t);

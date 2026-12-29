@@ -399,6 +399,8 @@ impl Topology {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PocConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning_file: Option<std::path::PathBuf>,
     pub mount_id: u32,
     pub root: String,
     pub immutable: bool,
@@ -416,7 +418,11 @@ pub struct PocConfig {
 
 impl PocConfig {
     pub fn check(&self) -> Result<(), &'static str> {
-        if !self.immutable
+        if self
+            .tuning_file
+            .as_ref()
+            .is_some_and(|p| !p.is_absolute() || self.topology.is_none())
+            || !self.immutable
             || !self.direct_ufs
             || self.mount_id == 0
             || !self.root.starts_with('/')
@@ -470,6 +476,7 @@ impl PocConfig {
 fn read_through_poc_is_explicit_and_scoped() {
     assert!(crate::ClusterConf::default().read_through_poc.is_none());
     let mut cfg = PocConfig {
+        tuning_file: None,
         topology: None,
         mount_id: 1,
         root: "/cache".into(),

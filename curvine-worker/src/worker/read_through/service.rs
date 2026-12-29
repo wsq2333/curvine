@@ -20,6 +20,7 @@ use super::{
     EndpointBudget, ReadBudget,
 };
 use crate::block::BlockStore;
+use curvine_client_core::block::read_through_tuning::Tuning;
 use curvine_client_core::block::{
     read_through::ReadFailure,
     read_through_control::{binding, MasterPeers, Peer, IDLE, LIFE},
@@ -213,6 +214,7 @@ pub async fn listen(
         )
     };
     let listener = TcpListener::bind(addr).await?;
+    let tuning = Tuning::watch(cfg);
     let bytes = 8 * READ_THROUGH_MAX_FRAME as usize;
     let budget = Arc::new(ReadBudget::new(8, bytes).ok_or_else(invalid)?);
     let svc = Arc::new(Service {
@@ -264,7 +266,7 @@ pub async fn listen(
                         break;
                     }
                     _ = tasks.join_next(), if !tasks.is_empty() => {},
-                    result = listener.accept(), if view.is_some() && tasks.len() < 32 => {
+                    result = listener.accept(), if view.is_some() && tasks.len() < tuning.get().worker_connections => {
                         let Ok((sock, _)) = result else { break 'serve };
                         let Some(snapshot) = view.clone() else { continue };
                         let s = svc.clone();
