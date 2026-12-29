@@ -221,3 +221,31 @@ impl MasterPeers {
         Err(last)
     }
 }
+
+impl Peer {
+    pub fn data_peers(cfg: &PocConfig) -> io::Result<std::collections::HashMap<u32, Peer>> {
+        let role = Pair::ClientWorker;
+        cfg.check()
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if let Some(t) = &cfg.topology {
+            t.workers
+                .iter()
+                .map(|w| {
+                    Ok((
+                        w.id,
+                        Peer {
+                            addr: w.addr,
+                            role,
+                            worker: w.id,
+                            key: Key::scoped(&cfg.key_dir, role, &t.cluster, w.id)?,
+                            multi: true,
+                            term: None,
+                        },
+                    ))
+                })
+                .collect()
+        } else {
+            Ok([(cfg.worker_id, Peer::new(cfg, role)?)].into())
+        }
+    }
+}

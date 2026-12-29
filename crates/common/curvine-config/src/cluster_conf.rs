@@ -114,12 +114,14 @@ impl ClusterConf {
         let mut conf: Self = doc.try_into()?;
         conf.normalize_whitespace();
         conf.validate()?;
-        if conf
+        if let Some(p) = conf
             .read_through_poc
             .as_ref()
-            .is_some_and(|p| p.topology.is_some())
+            .filter(|p| p.topology.is_some())
         {
-            return err_box!("multi-node read-through not enabled");
+            if p.check().is_err() || !p.topology.as_ref().is_some_and(|t| t.check_members(&conf)) {
+                return err_box!("read-through topology does not match cluster membership");
+            }
         }
         conf.discovery.init(&conf.cluster_id)?;
         conf.resolve_master_addrs();

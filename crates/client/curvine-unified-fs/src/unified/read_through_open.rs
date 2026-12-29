@@ -22,7 +22,7 @@ use super::{
 use curvine_client_core::{
     block::{
         read_through::{acquire, ReadChannel, ReadFailure, WorkerConnection},
-        read_through_control::{request_id, Pair, Peer, IDLE, LIFE},
+        read_through_control::{request_id, MasterPeers, Pair, Peer, IDLE, LIFE},
     },
     file::CurvineFileSystem,
 };
@@ -33,7 +33,7 @@ use curvine_config::{
 use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{Path, Reader, UfsReadSource};
 use curvine_model::MountInfo;
-use curvine_proto::{AcquireReadThroughRequest, RtOp, READ_THROUGH_MAX_FRAME};
+use curvine_proto::{AcquireReadThroughRequest, READ_THROUGH_MAX_FRAME};
 use curvine_runtime::sync::FastMutex;
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -42,8 +42,8 @@ pub type PocReader = ReadThroughReader<Connect>;
 
 pub(super) struct PocClient {
     cfg: PocConfig,
-    master: Peer,
-    worker: Peer,
+    master: MasterPeers,
+    workers: Arc<std::collections::HashMap<u32, Peer>>,
     probes: Arc<ProbeGate>,
     source: FastMutex<Option<ReadThroughSource>>,
 }
@@ -57,13 +57,19 @@ impl PocClient {
         let Some(cfg) = &conf.read_through_poc else {
             return Ok(None);
         };
-        if !conf.client.enable_unified_fs || !conf.client.enable_rust_read_ufs {
+        if cfg
+            .topology
+            .as_ref()
+            .is_some_and(|t| !t.check_members(conf))
+            || !conf.client.enable_unified_fs
+            || !conf.client.enable_rust_read_ufs
+        {
             return Err(invalid());
         }
         Ok(Some(Arc::new(Self {
             cfg: cfg.clone(),
-            master: Peer::new(cfg, Pair::ClientMaster).map_err(|_| invalid())?,
-            worker: Peer::new(cfg, Pair::ClientWorker).map_err(|_| invalid())?,
+            master: MasterPeers::new(cfg, Pair::ClientMaster, 0).map_err(|_| invalid())?,
+            workers: Arc::new(Peer::data_peers(cfg).map_err(|_| invalid())?),
             probes: ProbeGate::new(64),
             source: FastMutex::new(None),
         })))
@@ -111,12 +117,8 @@ impl PocClient {
         error: Option<FsError>,
     ) -> FsResult<UnifiedReader> {
         let scope = match error {
-            Some(FsError::FileNotFound(_)) => match self
-                .master
-                .call(self.master.request(RtOp::RtSnapshot, "", ""))
-                .await
-            {
-                Ok(reply) => {
+            Some(FsError::FileNotFound(_)) => match self.master.discover("").await {
+                Ok((leader, reply)) => {
                     let s = reply.scope.ok_or_else(invalid)?;
                     if s.mount_id != mount.info().mount_id
                         || s.block_size != mount.block_size()
@@ -125,21 +127,24 @@ impl PocClient {
                     {
                         return Err(invalid());
                     }
-                    Some(s)
+                    Some((s, leader))
                 }
-                Err(ReadFailure::Busy | ReadFailure::Unavailable) => None,
+                Err(e @ (ReadFailure::Busy | ReadFailure::Unavailable)) => {
+                    super::read_through_reader::count_fallback(e);
+                    None
+                }
                 Err(_) => return Err(invalid()),
             },
             None | Some(FsError::Expired(_) | FsError::Timeout(_)) => None,
             Some(e) => return Err(e),
         };
-        let generation = scope.as_ref().map_or(0, |s| s.generation);
+        let generation = scope.as_ref().map_or(0, |(s, _)| s.generation);
         let direct = self
             .source(&mount, generation)?
             .open_for(&mount, generation, path.path())
             .await
             .map_err(|_| FsError::common("read-through source unavailable or changed"))?;
-        let reader = if let Some(miss) =
+        let reader = if let Some((miss, master)) =
             scope.filter(|_| mount.route(direct.len(), 0, true) == Route::Proxy)
         {
             let object = direct.object(path.path())?;
@@ -152,7 +157,7 @@ impl PocClient {
                 probes: self.probes.clone(),
                 acquire_timeout: IDLE,
             };
-            let (master, worker) = (self.master.clone(), self.worker.clone());
+            let workers = self.workers.clone();
             let cv = cv.clone();
             let path = path.clone();
             let connect: Connect = Box::pin(async move {
@@ -178,7 +183,8 @@ impl PocClient {
                     }
                     other => other?,
                 };
-                let conn = WorkerConnection::connect(&worker, &grant).await?;
+                let worker = workers.get(&grant.worker()).ok_or(ReadFailure::Denied)?;
+                let conn = WorkerConnection::connect(worker, &grant).await?;
                 ReadChannel::new(conn, grant, READ_THROUGH_MAX_FRAME, IDLE, deadline)
             });
             UnifiedReader::ReadThrough(Box::new(ReadThroughReader::new(direct, plan, connect)))

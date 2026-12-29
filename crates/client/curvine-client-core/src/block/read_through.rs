@@ -72,6 +72,9 @@ pub struct GrantedRead {
 }
 
 impl GrantedRead {
+    pub fn worker(&self) -> u32 {
+        self.grant.worker
+    }
     #[cfg(feature = "test-util")]
     pub fn fixture(grant: ReadThroughGrant, object: ReadObject) -> Self {
         Self { grant, object }

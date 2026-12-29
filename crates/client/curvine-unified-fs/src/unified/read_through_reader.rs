@@ -116,6 +116,7 @@ impl<F> ReadThroughReader<F> {
     }
 
     fn fail(&mut self, reason: ReadFailure, probe: Option<Probe>) -> FsResult<()> {
+        count_fallback(reason);
         if reason == ReadFailure::Busy {
             if let Some(probe) = probe {
                 probe.busy(Instant::now(), Duration::from_millis(20))
@@ -252,6 +253,25 @@ impl<F: Future<Output = Result<ReadChannel, ReadFailure>>> Reader for ReadThroug
         let direct = self.direct.complete().await;
         close.and(direct)
     }
+}
+
+use std::sync::atomic::{AtomicU64, Ordering as CountOrder};
+static BUSY: AtomicU64 = AtomicU64::new(0);
+static UNAVAILABLE: AtomicU64 = AtomicU64::new(0);
+pub(super) fn count_fallback(reason: ReadFailure) {
+    let counter = match reason {
+        ReadFailure::Busy => &BUSY,
+        ReadFailure::Unavailable => &UNAVAILABLE,
+        _ => return,
+    };
+    counter.fetch_add(1, CountOrder::Relaxed);
+}
+/// Process-local SDK fallbacks by reason (busy, unavailable). No path labels.
+pub fn read_through_fallbacks() -> (u64, u64) {
+    (
+        BUSY.load(CountOrder::Relaxed),
+        UNAVAILABLE.load(CountOrder::Relaxed),
+    )
 }
 
 #[cfg(test)]
