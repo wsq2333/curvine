@@ -47,6 +47,12 @@ pub struct Peer {
     multi: bool,
     term: Option<u64>,
 }
+enum OpenFailure {
+    Offline,
+    Interrupted,
+    Denied,
+}
+
 impl Peer {
     pub fn new(cfg: &PocConfig, role: Pair) -> io::Result<Self> {
         cfg.check()
@@ -75,14 +81,27 @@ impl Peer {
         self.worker
     }
     pub async fn open(&self, context: &[u8]) -> Result<RpcFrame, ReadFailure> {
+        self.dial(context).await.map_err(|e| match e {
+            OpenFailure::Offline => ReadFailure::Unavailable,
+            _ => ReadFailure::Denied,
+        })
+    }
+
+    async fn dial(&self, context: &[u8]) -> Result<RpcFrame, OpenFailure> {
+        use io::ErrorKind::*;
         let io = TcpStream::connect(self.addr)
             .await
-            .map_err(|_| ReadFailure::Unavailable)?;
+            .map_err(|_| OpenFailure::Offline)?;
         let io = self
             .key
             .connect(io, context)
             .await
-            .map_err(|_| ReadFailure::Denied)?;
+            .map_err(|e| match e.kind() {
+                UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | TimedOut => {
+                    OpenFailure::Interrupted
+                }
+                _ => OpenFailure::Denied,
+            })?;
         Ok(RpcFrame::with_client(io, 64 << 10))
     }
     pub fn request(&self, op: RtOp, session: &str, ticket: &str) -> RtControl {
@@ -102,39 +121,42 @@ impl Peer {
     }
     pub async fn call(&self, req: RtControl) -> Result<RtResponse, ReadFailure> {
         tokio::time::timeout(IDLE, async {
-            let mut f = self.open(&[]).await?;
-            let msg = MessageBuilder::new_rpc(RpcCode::ReadThroughControl)
-                .proto_header(req)
-                .build();
-            let id = msg.req_id();
-            let seq = msg.seq_id();
-            f.send(msg).await.map_err(|_| ReadFailure::Unavailable)?;
-            let reply = f.receive().await.map_err(|_| ReadFailure::Unavailable)?;
-            if reply.is_empty() && reply.time.is_none() {
-                return Err(ReadFailure::Unavailable);
-            }
-            if reply.code() != i8::from(RpcCode::ReadThroughControl)
-                || reply.req_id() != id
-                || reply.seq_id() != seq
-                || reply.request_status() != RequestStatus::Rpc
-                || !reply.is_success()
-                || reply.data_len() != 0
-                || reply.header_len() > 65536
-            {
-                return Err(ReadFailure::Invalid);
-            }
-            let response = reply
-                .parse_header::<RtResponse>()
-                .map_err(|_| ReadFailure::Invalid)?;
-            if response.outcome != ReadThroughOutcome::RtAccepted as i32 {
-                return Err(super::read_through::refusal(ReadThroughOutcome::from_i32(
-                    response.outcome,
-                )));
-            }
-            Ok(response)
+            Self::exchange(self.open(&[]).await?, req).await
         })
         .await
         .map_err(|_| ReadFailure::Unavailable)?
+    }
+
+    async fn exchange(mut f: RpcFrame, req: RtControl) -> Result<RtResponse, ReadFailure> {
+        let msg = MessageBuilder::new_rpc(RpcCode::ReadThroughControl)
+            .proto_header(req)
+            .build();
+        let id = msg.req_id();
+        let seq = msg.seq_id();
+        f.send(msg).await.map_err(|_| ReadFailure::Unavailable)?;
+        let reply = f.receive().await.map_err(|_| ReadFailure::Unavailable)?;
+        if reply.is_empty() && reply.time.is_none() {
+            return Err(ReadFailure::Unavailable);
+        }
+        if reply.code() != i8::from(RpcCode::ReadThroughControl)
+            || reply.req_id() != id
+            || reply.seq_id() != seq
+            || reply.request_status() != RequestStatus::Rpc
+            || !reply.is_success()
+            || reply.data_len() != 0
+            || reply.header_len() > 65536
+        {
+            return Err(ReadFailure::Invalid);
+        }
+        let response = reply
+            .parse_header::<RtResponse>()
+            .map_err(|_| ReadFailure::Invalid)?;
+        if response.outcome != ReadThroughOutcome::RtAccepted as i32 {
+            return Err(super::read_through::refusal(ReadThroughOutcome::from_i32(
+                response.outcome,
+            )));
+        }
+        Ok(response)
     }
 }
 
@@ -184,6 +206,7 @@ impl MasterPeers {
     pub async fn discover(&self, session: &str) -> Result<(Peer, RtResponse), ReadFailure> {
         let first = self.hint.load(Ordering::Relaxed);
         let mut last = ReadFailure::Unavailable;
+        let mut interrupted_client = false;
         for offset in 0..self.peers.len() {
             let index = (first + offset) % self.peers.len();
             let mut p = self.peers[index].clone();
@@ -192,13 +215,25 @@ impl MasterPeers {
             } else {
                 RtOp::RtSnapshot
             };
-            let call = p.call(p.request(op, session, ""));
+            let req = p.request(op, session, "");
             let result = if p.multi {
-                tokio::time::timeout(IDLE / 3, call)
+                use tokio::time::{timeout_at, Instant};
+                let deadline = Instant::now() + IDLE / 3;
+                // Only discovery may switch peers. Never redirect a bound ticket.
+                let frame = match timeout_at(deadline, p.dial(&[])).await {
+                    Ok(Ok(frame)) => frame,
+                    Ok(Err(OpenFailure::Denied)) => return Err(ReadFailure::Denied),
+                    Ok(Err(OpenFailure::Offline)) => continue,
+                    Ok(Err(OpenFailure::Interrupted)) | Err(_) => {
+                        interrupted_client |= p.role == Pair::ClientMaster;
+                        continue;
+                    }
+                };
+                timeout_at(deadline, Peer::exchange(frame, req))
                     .await
                     .unwrap_or(Err(ReadFailure::Unavailable))
             } else {
-                call.await
+                p.call(req).await
             };
             match result {
                 Ok(r) => {
@@ -218,7 +253,13 @@ impl MasterPeers {
                 Err(e) => return Err(e),
             }
         }
-        Err(last)
+        // An incomplete handshake cannot authorize a client bypass.
+        // Workers retain their listener on Unavailable.
+        Err(if interrupted_client {
+            ReadFailure::Denied
+        } else {
+            last
+        })
     }
 }
 
@@ -246,6 +287,64 @@ impl Peer {
                 .collect()
         } else {
             Ok([(cfg.worker_id, Peer::new(cfg, role)?)].into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn read_through_discovery_never_authorizes_incomplete_proof() {
+        for (pair, worker) in [(Pair::ClientMaster, 0), (Pair::WorkerMaster, 1)] {
+            let root = std::env::temp_dir().join(format!("rt-discovery-{}", request_id()));
+            let dir = root.join(worker.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let name = if worker == 0 {
+                "client-master"
+            } else {
+                "worker-master"
+            };
+            std::fs::write(dir.join(name), [9u8; 32]).unwrap();
+            let key = Key::scoped(&root, pair, "test", worker).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            for partial in [true, false] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let peer = Peer {
+                    addr: listener.local_addr().unwrap(),
+                    role: pair,
+                    key: key.clone(),
+                    worker,
+                    multi: true,
+                    term: None,
+                };
+                let peers = MasterPeers {
+                    peers: vec![peer],
+                    hint: Arc::default(),
+                };
+                let fake = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    stream.read_exact(&mut [0u8; 37]).await.unwrap();
+                    let proof = [0u8; 64];
+                    stream
+                        .write_all(&proof[..if partial { 8 } else { 64 }])
+                        .await
+                        .unwrap();
+                });
+                let err = peers.discover("s").await.err().unwrap();
+                assert_eq!(
+                    err,
+                    if partial && worker != 0 {
+                        ReadFailure::Unavailable
+                    } else {
+                        ReadFailure::Denied
+                    }
+                );
+                fake.await.unwrap();
+            }
         }
     }
 }

@@ -31,7 +31,7 @@ SIZE = 131101
 
 
 class Link(socketserver.BaseRequestHandler):
-    """Bidirectional loopback relay. Only fixture Raft links pass through it."""
+    """Bidirectional loopback relay for private fixture connections."""
     def handle(self):
         blocked = self.server.blocked
         if blocked.is_set():
@@ -52,6 +52,7 @@ class Link(socketserver.BaseRequestHandler):
 
 class Failover(Cluster):
     links = None
+    discovery = None
 
     def config(self, role, enabled, batch=False):
         path = super().config(role, enabled, batch)
@@ -61,6 +62,12 @@ class Failover(Cluster):
                 if src == role:
                     text = text.replace(f'port={self.nodes[dst]["log"]}}}',
                                         f'port={link.server_address[1]}}}')
+            path.write_text(text)
+        if role in WORKERS and enabled and self.discovery:
+            text = path.read_text()
+            for name, link in self.discovery.items():
+                text = text.replace(f'{HOST}:{self.nodes[name]["private"]}"',
+                                    f'{HOST}:{link.server_address[1]}"')
             path.write_text(text)
         return path
 
@@ -120,6 +127,53 @@ class Failover(Cluster):
                  "action": {"type": "delay", "duration_ms": 10000}}
         check(evidence(rule(setup), point, pid) is None, "stale fault")
         return lambda: evidence(rule(), point, pid)
+
+    def reconnect(self, stack):
+        self.discovery = {}
+
+        class Interrupt(Link):
+            def handle(self):
+                if self.server.once:
+                    self.server.once = False
+                    self.server.hit.set()
+                    return
+                if self.server.blocked.is_set():
+                    self.request.settimeout(2)
+                    if self.request.recv(37):
+                        self.request.sendall(bytes(8))
+                        self.server.hit.set()
+                    return
+                super().handle()
+
+        for name in MASTERS:
+            link = stack.enter_context(socketserver.ThreadingTCPServer((HOST, 0), Interrupt))
+            link.target = self.nodes[name]["private"]
+            link.daemon_threads = True
+            link.once = True
+            link.blocked = threading.Event()
+            link.hit = threading.Event()
+            self.discovery[name] = link
+            threading.Thread(target=link.serve_forever, args=(0.1,), daemon=True).start()
+            stack.callback(link.shutdown)
+        self.boot()
+        identity = self.leader()
+        check(all(link.hit.is_set() for link in self.discovery.values()), "startup fault missed")
+        for link in self.discovery.values():
+            link.hit.clear()
+            link.blocked.set()
+        wait_for(lambda: all(link.hit.is_set() for link in self.discovery.values()),
+                 10, "no interrupted refresh")
+        start = time.monotonic()
+        old = len(self.logs(identity[1]))
+        for link in self.discovery.values():
+            link.blocked.clear()
+        wait_for(lambda: all(f"D4 registered worker={wid} " in self.logs(identity[1])[old:]
+                             for wid in self.ids.values()), 15, "registration did not recover")
+        self.report("registration", seconds=time.monotonic() - start)
+        for n in range(4):
+            path = f"/root/reconnect-{n}"
+            self.hit(path, SIZE, *self.cold(path, SIZE))
+        check(self.leader() == identity and not self.sink.attempts, "unexpected failover")
 
     def lost_writer(self):
         self.boot()
@@ -250,7 +304,10 @@ if __name__ == "__main__":
     with Sandbox() as box, Origin(box) as source:
         t = Failover(box, source, *sys.argv[1:3])
         with t.monitor():
-            if sys.argv[3] == "lost-writer":
+            if sys.argv[3] == "reconnect":
+                with ExitStack() as links:
+                    t.reconnect(links)
+            elif sys.argv[3] == "lost-writer":
                 t.lost_writer()
             elif sys.argv[3] == "partition":
                 with ExitStack() as links:
