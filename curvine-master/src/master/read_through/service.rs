@@ -525,8 +525,16 @@ async fn handle(socket: TcpStream, keys: Arc<[Key; 2]>, state: Arc<Mutex<Control
         }
         RpcCode::ReadThroughControl => {
             let q = msg.parse_header::<RtControl>().ok()?;
+            #[cfg(feature = "fault-injection")]
+            if q.op == RtOp::RtCommit as i32 {
+                if let Some(receipt) = &q.receipt {
+                    log::info!("read-through commit received for block {}", receipt.block);
+                }
+            }
             let reply = tokio::task::spawn_blocking(move || {
                 let mut control = state.lock();
+                #[cfg(feature = "fault-injection")]
+                let active = control.active.as_ref().map(|a| a.block.id);
                 let reply = control.dispatch(role, &q).unwrap_or_else(|why| RtResponse {
                     outcome: why as i32,
                     ..Default::default()
@@ -539,10 +547,33 @@ async fn handle(socket: TcpStream, keys: Arc<[Key; 2]>, state: Arc<Mutex<Control
                 {
                     return None;
                 }
+                // A replay from done can return Published without retiring an attempt.
+                #[cfg(feature = "fault-injection")]
+                let reply = {
+                    let published = active.filter(|_| {
+                        control.active.is_none()
+                            && matches!(RtOp::from_i32(q.op), Some(RtOp::RtCommit | RtOp::RtStatus))
+                            && reply.publication == Some(Pub::RtPublished as i32)
+                    });
+                    (reply, published)
+                };
                 Some(reply)
             })
             .await
             .ok()??;
+            #[cfg(feature = "fault-injection")]
+            let reply = {
+                let (response, published) = reply;
+                if let Some(block) = published {
+                    crate::fault_point! {
+                        async,
+                        name: "master.read_through.before_published_reply",
+                        description: "After the first publication confirmation, before sending the reply",
+                        context: { "block_id" => block, "pid" => std::process::id() as i64 },
+                    }
+                }
+                response
+            };
             MessageBuilder::success_with_header(&msg, reply).build()
         }
         _ => return None,

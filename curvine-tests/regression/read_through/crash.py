@@ -19,7 +19,8 @@ from runner import HOST, Sandbox, check, wait_for
 TARGET = "/root/crash"
 SIZE = 131101
 WINDOW = 45
-POINTS = {"worker": "worker.read_through.before_commit"}
+POINTS = {"worker": "worker.read_through.before_commit",
+          "master": "master.read_through.before_published_reply"}
 
 
 def fetch(port, path, token=None, body=None):
@@ -67,6 +68,8 @@ def cut(box, role, proc, start, limit):
 
 
 class Crash(Acceptance):
+    limit = 10
+
     def start(self, enabled, roles=("master", "worker"), deadline=None):
         if enabled:
             self.box.env["RT_TEST_AUTH"] = self.token
@@ -196,7 +199,7 @@ class Crash(Acceptance):
         self.hot(*self.original)
 
     def exercise(self, role):
-        self.role, self.limit = role, 10
+        self.role = role
         self.token = secrets.token_hex(32)
         with self.monitor() as sink:
             self.original = self.bootstrap()
@@ -204,6 +207,51 @@ class Crash(Acceptance):
             block = self.trigger()
             self.recover(block)
             check(not sink.attempts, "unexpected Transfer attempt")
+
+
+def one_commit(log, block):
+    commits = re.findall(r"read-through commit received for block (\d+)", log)
+    check(commits == [str(block)], "BLOCKED: missing, unrelated or repeated Commit")
+
+
+class Published(Crash):
+    # The control RPC has a 3 s idle timeout even though the delay is 10 s.
+    limit = 3
+
+    def trigger(self):
+        self.visible = None
+        self.log = self.box.path("logs/master.log")
+        self.offset = self.log.stat().st_size
+        block = super().trigger()
+        # Only read the failed process's log segment, before starting a new PID.
+        one_commit(tail(self.log, self.offset), block)
+        return block
+
+    def check_target(self, block):
+        visible = self.visible_complete(TARGET, SIZE)
+        check(visible is not None and visible[2] == str(block), "wrong publication")
+        if self.visible is None:
+            self.visible = visible
+            self.report(TARGET, phase="published", visible=visible, journal=self.journal())
+        check(visible == self.visible, "published identity changed")
+
+    def recover(self, block):
+        worker = self.box.children["worker"]
+        check(self.start(True, ("master",)) == self.worker, "worker changed")
+        wait_for(lambda: self.call("identity", enabled=True, optional=True), 30,
+                 "private registration unavailable")
+        self.check_target(block)
+        self.snapshot("master_restarted")
+        self.hot(TARGET, SIZE, self.visible)
+        self.settle(block)
+        self.hot(TARGET, SIZE, self.visible)
+        blocks = self.snapshot("settled")
+        check(blocks == {**self.before, self.disk: SIZE}, "unexpected recovery inventory")
+        check(self.box.children["worker"] is worker and worker.poll() is None,
+              "surviving worker replaced")
+        self.boundary(65539)
+        self.check_target(block)
+        self.hot(TARGET, SIZE, self.visible)
 
 
 if __name__ == "__main__":
@@ -214,5 +262,6 @@ if __name__ == "__main__":
     parser.add_argument("role", choices=POINTS)
     args = parser.parse_args()
     with Sandbox() as box, Origin(box) as origin:
-        Crash(box, origin, args.server, args.probe).exercise(args.role)
+        trial = Published if args.role == "master" else Crash
+        trial(box, origin, args.server, args.probe).exercise(args.role)
     print("PASS crash", args.role)

@@ -5,7 +5,7 @@ import signal
 import unittest
 from unittest.mock import Mock, patch
 
-from crash import POINTS, cut, evidence, gauge
+from crash import POINTS, cut, evidence, gauge, one_commit
 
 
 class CrashEvidence(unittest.TestCase):
@@ -46,3 +46,19 @@ class CrashEvidence(unittest.TestCase):
         self.assertEqual(gauge(sample, "scheduled_bytes"), 0)
         self.assertIsNone(gauge(sample * 2, "scheduled_bytes"))
         self.assertIsNone(gauge(sample, "fs_used"))
+
+    def test_only_one_commit_before_reply_loss(self):
+        line = "read-through commit received for block 123\n"
+        one_commit(line, 123)
+        for bad in ("", line * 2, line.replace("123", "456")):
+            with self.assertRaises(AssertionError):
+                one_commit(bad, 123)
+
+    def test_late_exit_cannot_count_as_reply_loss(self):
+        box, proc = Mock(), Mock()
+        box.children = {"master": proc}
+        proc.poll.return_value = None
+        proc.wait.return_value = -signal.SIGKILL
+        with patch("crash.time.monotonic", side_effect=[2.99, 3.0]):
+            with self.assertRaises(AssertionError):
+                cut(box, "master", proc, 0, 3)
