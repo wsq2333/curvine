@@ -17,6 +17,7 @@
 use super::{
     attempt::Attempt,
     authority::{serving_term, ReadView},
+    registry::Registry,
     Grants,
 };
 use crate::master::fs::{
@@ -60,6 +61,7 @@ struct Prepared {
 }
 
 struct Done {
+    worker: u32,
     until: Instant,
     id: String,
     session: String,
@@ -81,6 +83,7 @@ pub(crate) struct Control {
     mount: EligibleMount,
     worker: u32,
     session: String,
+    registry: Option<Registry>,
     grants: Grants,
     active: Option<Prepared>,
     done: HashMap<String, Done>,
@@ -96,12 +99,22 @@ impl Control {
             drop_reply: None,
             #[cfg(test)]
             admission_clock: None,
+            registry: None,
             grants: Grants::new(MAX, LIFE).unwrap(),
             active: None,
             done: HashMap::new(),
         }
     }
 
+    pub(crate) fn cluster(
+        fs: MasterFilesystem,
+        mount: EligibleMount,
+        topology: curvine_config::read_through::Topology,
+    ) -> Self {
+        let mut c = Self::new(fs, mount, 0);
+        c.registry = Some(Registry::new(topology));
+        c
+    }
     fn scope(&self) -> Result<ReadThroughMiss> {
         let term = serving_term(&self.fs.master_monitor).ok_or(Why::RtStale)?;
         let generation = self
@@ -117,16 +130,21 @@ impl Control {
         })
     }
 
-    fn check_worker(&self, session: &str) -> Result<()> {
+    fn check_worker(&self, id: u32, session: &str) -> Result<()> {
         if session.is_empty() {
             return Err(Why::RtDenied);
         }
         let wm = self.fs.worker_manager.read();
         let worker = wm
-            .get_worker(self.worker)
+            .get_worker(id)
             .filter(|w| w.is_live())
             .ok_or(Why::RtBusy)?;
-        if worker.worker_session_id != session {
+        if self
+            .registry
+            .as_ref()
+            .is_some_and(|r| !r.matches(&worker.address))
+            || worker.worker_session_id != session
+        {
             return Err(Why::RtDenied);
         }
         Ok(())
@@ -136,6 +154,7 @@ impl Control {
         &self,
         req: &'a Request,
         mount: &'a EligibleMount,
+        worker: u32,
         session: &'a str,
     ) -> Result<ReadView<'a>> {
         let scope = self.scope()?;
@@ -158,22 +177,42 @@ impl Control {
             version: &req.version,
             length: req.length,
             cached,
-            worker: self.worker,
+            worker,
             session,
         })
     }
 
     pub(crate) fn acquire(&mut self, r: &Request) -> Result<Reply> {
-        if self.check_worker(&self.session).is_err() {
-            return Err(Why::RtBusy);
-        }
+        let now = Instant::now();
+        self.grants.expire(now);
+        let previous = self
+            .grants
+            .requests
+            .get(&(DOMAIN.into(), r.request_id))
+            .and_then(|t| self.grants.entries.get(t));
+        let fresh = previous.is_none();
+        let (id, session) = match (&self.registry, previous) {
+            (Some(reg), Some(e)) if reg.live(e.grant.worker, &e.grant.session, now) => {
+                (e.grant.worker, e.grant.session.clone())
+            }
+            (Some(_), Some(_)) => return Err(Why::RtStale),
+            (Some(reg), None) => reg.choose(&self.fs, &self.mount, now).ok_or(Why::RtBusy)?,
+            (None, _) => (self.worker, self.session.clone()),
+        };
+        self.check_worker(id, &session).map_err(|_| Why::RtBusy)?;
         let m = self.mount.clone();
-        let session = self.session.clone();
-        let v = self.read_view(r, &m, &session)?;
-        Ok(v.acquire(&mut self.grants, Instant::now(), r))
+        let v = self.read_view(r, &m, id, &session)?;
+        let reply = v.acquire(&mut self.grants, Instant::now(), r);
+        if fresh && reply.grant.is_some() {
+            if let Some(reg) = &mut self.registry {
+                reg.cursor = id;
+            }
+        }
+        Ok(reply)
     }
 
-    fn claim(&mut self, ticket: &str) -> Result<RtResponse> {
+    fn claim(&mut self, q: &RtControl) -> Result<RtResponse> {
+        let ticket = &q.ticket;
         let req = self
             .grants
             .entries
@@ -182,8 +221,7 @@ impl Control {
             .request
             .clone();
         let m = self.mount.clone();
-        let session = self.session.clone();
-        let v = self.read_view(&req, &m, &session)?;
+        let v = self.read_view(&req, &m, q.worker, &q.session)?;
         v.claim(&mut self.grants, Instant::now(), ticket)?;
         let mut reply = ok();
         reply.request = Some(req);
@@ -207,6 +245,7 @@ impl Control {
         let e = self.grants.entries.get(&q.ticket).ok_or(Why::RtStale)?;
         if !e.claimed
             || e.finished
+            || e.grant.worker != q.worker
             || e.grant.session != q.session
             || Some(&e.request) != q.verified.as_ref()
             || self.done.contains_key(&q.ticket)
@@ -229,7 +268,7 @@ impl Control {
             if self.done.len() >= MAX {
                 return Err(Why::RtBusy);
             }
-            let view = self.read_view(&e.request, &self.mount, &self.session)?;
+            let view = self.read_view(&e.request, &self.mount, q.worker, &q.session)?;
             let a = self
                 .fs
                 .claim_fill(&view, &e.request)
@@ -240,7 +279,7 @@ impl Control {
                 .and_then(|id| self.fs.allocate_stage_block(&a).map(|b| (id, b)));
             let (inode, located) = match allocated {
                 Ok((id, b))
-                    if b.locs.len() == 1 && b.locs[0].worker_id == self.worker && !b.has_spdk =>
+                    if b.locs.len() == 1 && b.locs[0].worker_id == q.worker && !b.has_spdk =>
                 {
                     (id, b)
                 }
@@ -268,7 +307,7 @@ impl Control {
             reply.prepare_pending = Some(true);
             return Ok(reply);
         }
-        if Instant::now() >= a.until {
+        if self.registry.is_some() && Instant::now() >= a.until {
             return Err(Why::RtStale);
         }
         reply.block = Some(a.block.clone());
@@ -292,7 +331,8 @@ impl Control {
             return Err(Why::RtInvalid);
         }
         if let Some(done) = self.done.get(&q.ticket) {
-            if done.session != q.session
+            if done.worker != q.worker
+                || done.session != q.session
                 || done.receipt.is_some()
                 || done.result != Pub::RtStaleResult
             {
@@ -323,6 +363,7 @@ impl Control {
     fn complete(&mut self, op: RtOp, q: &RtControl) -> Result<RtResponse> {
         if let Some(done) = self.done.get(&q.ticket) {
             if done.id != q.attempt
+                || done.worker != q.worker
                 || done.session != q.session
                 || (op == RtOp::RtCommit && done.receipt != q.receipt)
             {
@@ -344,6 +385,7 @@ impl Control {
             .filter(|a| {
                 a.ticket == q.ticket
                     && a.attempt.id() == q.attempt
+                    && a.attempt.worker() == q.worker
                     && a.attempt.session == q.session
             })
             .ok_or(Why::RtStale)?;
@@ -387,7 +429,7 @@ impl Control {
                         &a.attempt,
                         Receipt {
                             block: r.block,
-                            worker: self.worker,
+                            worker: q.worker,
                             session: q.session.clone(),
                             storage: r.storage.into(),
                             offset: r.offset,
@@ -434,6 +476,7 @@ impl Control {
         self.done.insert(
             a.ticket,
             Done {
+                worker: a.attempt.worker(),
                 until: a.until,
                 id: a.attempt.id().to_owned(),
                 session: a.attempt.session.clone(),
@@ -448,7 +491,16 @@ impl Control {
     pub(crate) fn dispatch(&mut self, role: Pair, q: &RtControl) -> Result<RtResponse> {
         use RtOp::*;
         let op = RtOp::from_i32(q.op).ok_or(Why::RtInvalid)?;
-        if q.protocol != READ_THROUGH_PROTOCOL || q.worker != self.worker {
+        if self.registry.is_some() {
+            if q.protocol != curvine_proto::READ_THROUGH_CLUSTER_PROTOCOL
+                || (role == Pair::ClientMaster && q.worker != 0)
+            {
+                return Err(Why::RtDenied);
+            }
+            if !matches!(op, RtRegister | RtSnapshot) && q.leader_term != Some(self.scope()?.term) {
+                return Err(Why::RtStale);
+            }
+        } else if q.protocol != READ_THROUGH_PROTOCOL || q.worker != self.worker {
             return Err(Why::RtDenied);
         }
         if op == RtSnapshot && role == Pair::ClientMaster {
@@ -461,7 +513,7 @@ impl Control {
         }
         // Only registration may retry a missing ordinary heartbeat.
         // Never accept an old session in place of a live replacement.
-        self.check_worker(&q.session).map_err(|why| {
+        self.check_worker(q.worker, &q.session).map_err(|why| {
             if op == RtRegister {
                 why
             } else {
@@ -471,24 +523,31 @@ impl Control {
         if op == RtRegister {
             let mut r = ok();
             r.scope = Some(self.scope()?);
-            self.session.clone_from(&q.session);
+            if let Some(reg) = &mut self.registry {
+                reg.refresh(q.worker, &q.session, Instant::now())
+            } else {
+                self.session.clone_from(&q.session);
+            }
             return Ok(r);
         }
-        if q.session != self.session {
+        if !self
+            .registry
+            .as_ref()
+            .map_or(q.session == self.session, |r| {
+                r.live(q.worker, &q.session, Instant::now())
+            })
+        {
             return Err(Why::RtStale);
         }
         match op {
-            RtClaim => self.claim(&q.ticket),
+            RtClaim => self.claim(q),
             RtPrepare => self.prepare(q),
             RtAbandonPrepare => self.abandon_prepare(q),
             RtCommit | RtStatus | RtAbort => self.complete(op, q),
             RtFinish => {
-                if !self
-                    .grants
-                    .entries
-                    .get(&q.ticket)
-                    .is_some_and(|e| e.grant.session == q.session && e.claimed)
-                {
+                if !self.grants.entries.get(&q.ticket).is_some_and(|e| {
+                    e.grant.worker == q.worker && e.grant.session == q.session && e.claimed
+                }) {
                     return Err(Why::RtStale);
                 }
                 self.grants.finish(&q.ticket);
@@ -513,7 +572,7 @@ fn publication(p: Pub) -> RtResponse {
 }
 
 async fn handle(socket: TcpStream, keys: Arc<[Key; 2]>, state: Arc<Mutex<Control>>) -> Option<()> {
-    let (socket, role) = Key::accept(socket, keys.as_ref(), &[]).await.ok()?;
+    let (socket, role, bound) = Key::accept_bound(socket, keys.as_ref(), &[]).await.ok()?;
     let mut frame = RpcFrame::with_client(socket, 64 << 10);
     let msg = frame.receive().await.ok()?;
     if msg.request_status() != RequestStatus::Rpc || msg.data_len() != 0 || msg.header_len() > 65536
@@ -536,6 +595,9 @@ async fn handle(socket: TcpStream, keys: Arc<[Key; 2]>, state: Arc<Mutex<Control
         }
         RpcCode::ReadThroughControl => {
             let q = msg.parse_header::<RtControl>().ok()?;
+            if bound.is_some_and(|id| q.worker != id) {
+                return None;
+            }
             #[cfg(feature = "fault-injection")]
             if q.op == RtOp::RtCommit as i32 {
                 if let Some(receipt) = &q.receipt {

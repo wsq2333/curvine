@@ -384,6 +384,54 @@ fn read_through_prepare_waits_for_exact_add_block() {
 }
 
 #[test]
+fn read_through_four_workers_replay_and_wrong_owner() {
+    use curvine_config::read_through::{Topology, WorkerEndpoint};
+    let (fs, m) = setup();
+    multi_workers(&fs);
+    let topology = Topology {
+        cluster: "test".into(),
+        masters: vec![],
+        workers: (1..=4)
+            .map(|id| WorkerEndpoint {
+                id,
+                rpc: format!("127.0.0.1:{}", 9000 + id).parse().unwrap(),
+                addr: format!("127.0.0.1:{}", 9100 + id).parse().unwrap(),
+            })
+            .collect(),
+    };
+    let mut c = Control::cluster(fs.clone(), m.clone(), topology);
+    let mut q = message();
+    q.protocol = curvine_proto::READ_THROUGH_CLUSTER_PROTOCOL;
+    for worker in 1..=4 {
+        q.worker = worker;
+        c.dispatch(WorkerMaster, &q).unwrap();
+    }
+    for id in 1..=40 {
+        let (_, mut req) = read_request(&fs, &m, id, 42, 1, "s");
+        req.path = format!("/cache/{id}");
+        let grant = c.acquire(&req).unwrap().grant.unwrap();
+        assert_eq!(grant.worker, 1 + (id as u32 - 1) % 4);
+        assert_eq!(grant, c.acquire(&req).unwrap().grant.unwrap());
+        q.leader_term = Some(grant.term);
+        q.op = RtClaim as i32;
+        q.worker = grant.worker;
+        q.ticket = grant.ticket;
+        let mut late = q.clone();
+        late.leader_term = Some(grant.term + 1);
+        assert_eq!(c.dispatch(WorkerMaster, &late), Err(Why::RtStale));
+        let mut impostor = q.clone();
+        impostor.worker = q.worker % 4 + 1;
+        assert_eq!(c.dispatch(WorkerMaster, &impostor), Err(Why::RtDenied));
+        c.dispatch(WorkerMaster, &q).unwrap();
+        q.op = RtFinish as i32;
+        q.worker = grant.worker % 4 + 1;
+        assert!(c.dispatch(WorkerMaster, &q).is_err());
+        q.worker = grant.worker;
+        c.dispatch(WorkerMaster, &q).unwrap();
+    }
+}
+
+#[test]
 fn read_through_pending_delete_fences_another_worker() {
     let (mut log, fs, m) = logged();
     multi_workers(&fs);

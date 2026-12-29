@@ -214,3 +214,6 @@ mod tests {
 
 #[cfg(feature = "read-through-poc")]
 pub(crate) mod service;
+
+#[cfg(feature = "read-through-poc")]
+mod registry;
