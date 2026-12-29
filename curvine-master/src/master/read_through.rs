@@ -279,6 +279,8 @@ mod tests {
 }
 
 #[cfg(feature = "read-through-poc")]
+pub(crate) mod admission;
+#[cfg(feature = "read-through-poc")]
 pub(crate) mod service;
 
 #[cfg(feature = "read-through-poc")]

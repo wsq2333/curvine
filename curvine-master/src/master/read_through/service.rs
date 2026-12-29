@@ -87,6 +87,9 @@ pub(crate) struct Control {
     session: String,
     registry: Option<Registry>,
     tuning: Tuning,
+    pressure: Arc<std::sync::atomic::AtomicBool>,
+    issue_rate: super::admission::Bucket,
+    fill_rate: super::admission::Bucket,
     done_expiry: std::collections::BTreeSet<(Instant, String)>,
     grants: Grants,
     active: HashMap<u32, Prepared>,
@@ -105,6 +108,9 @@ impl Control {
             admission_clock: None,
             registry: None,
             tuning: Tuning::default(),
+            pressure: Default::default(),
+            issue_rate: Default::default(),
+            fill_rate: Default::default(),
             done_expiry: Default::default(),
             grants: Grants::new(MAX, LIFE).unwrap(),
             active: HashMap::new(),
@@ -226,6 +232,9 @@ impl Control {
             .ok_or(Why::RtDenied)?;
             return Err(Why::RtBypass);
         }
+        if fresh && !self.issue_rate.allow(now, &limits, &self.pressure, false) {
+            return Err(Why::RtBusy);
+        }
         let (id, session) = match (&self.registry, previous) {
             (Some(reg), Some(e)) if reg.live(e.grant.worker, &e.grant.session, now) => {
                 (e.grant.worker, e.grant.session.clone())
@@ -323,6 +332,13 @@ impl Control {
                 return Err(Why::RtStale);
             }
         } else {
+            if self.active.len() >= limits.global_writers {
+                rt::event("writers_full");
+                return Err(Why::RtBusy);
+            }
+            if !self.fill_rate.allow(now, &limits, &self.pressure, true) {
+                return Err(Why::RtBusy);
+            }
             if self.done.len() + self.active.len() >= limits.done_records {
                 rt::event("done_full");
                 return Err(Why::RtBusy);
@@ -753,6 +769,7 @@ fn publication(p: Pub) -> RtResponse {
 }
 
 struct ListenerState {
+    pressure: Arc<std::sync::atomic::AtomicBool>,
     tuning: Tuning,
     fs: MasterFilesystem,
     cfg: Option<PocConfig>,
@@ -795,7 +812,9 @@ impl ListenerState {
                     mount,
                     cfg.topology.clone().ok_or(Why::RtInvalid)?,
                 ));
-                self.active.as_mut().unwrap().tuning = self.tuning.clone();
+                let active = self.active.as_mut().unwrap();
+                active.tuning = self.tuning.clone();
+                active.pressure = self.pressure.clone();
                 log::info!("read-through serving term={}", epoch.term);
             }
         }
@@ -814,8 +833,31 @@ async fn handle(
     socket: TcpStream,
     keys: Arc<Vec<Key>>,
     state: Arc<Mutex<ListenerState>>,
+    clients: Arc<std::sync::atomic::AtomicUsize>,
+    connections: usize,
 ) -> Option<()> {
     let (socket, role, bound) = Key::accept_bound(socket, keys.as_ref(), &[]).await.ok()?;
+    // Reserve a quarter of authenticated capacity for completion and
+    // registration. The legacy endpoint retains its original connection cap.
+    struct ClientSlot(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for ClientSlot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let reserve = || {
+        let slot = ClientSlot(clients.clone());
+        if slot.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= connections {
+            rt::event("client_connections_full");
+            return None;
+        }
+        Some(slot)
+    };
+    let _client = if role == Pair::ClientMaster {
+        Some(reserve()?)
+    } else {
+        None
+    };
     let mut frame = RpcFrame::with_client(socket, 64 << 10);
     let msg = frame.receive().await.ok()?;
     if msg.request_status() != RequestStatus::Rpc || msg.data_len() != 0 || msg.header_len() > 65536
@@ -865,6 +907,13 @@ async fn handle(
         }
         RpcCode::ReadThroughControl => {
             let q = msg.parse_header::<RtControl>().ok()?;
+            let _opening = if role == Pair::WorkerMaster
+                && matches!(RtOp::from_i32(q.op), Some(RtOp::RtClaim | RtOp::RtPrepare))
+            {
+                Some(reserve()?)
+            } else {
+                None
+            };
             if bound.is_some_and(|id| q.worker != id) {
                 return None;
             }
@@ -998,6 +1047,7 @@ pub(crate) async fn listen_cluster(
     serve_state(
         (TcpListener::bind(addr).await?, Arc::new(keys)),
         ListenerState {
+            pressure: Default::default(),
             tuning: Tuning::watch(&cfg),
             fs,
             cfg: Some(cfg),
@@ -1033,6 +1083,7 @@ fn serve((listener, keys): Endpoint, state: Control, stop: oneshot::Receiver<()>
     serve_state(
         (listener, keys),
         ListenerState {
+            pressure: Default::default(),
             tuning: Tuning::default(),
             fs: state.fs.clone(),
             cfg: None,
@@ -1046,6 +1097,11 @@ fn serve((listener, keys): Endpoint, state: Control, stop: oneshot::Receiver<()>
 }
 fn serve_state((listener, keys): Endpoint, state: ListenerState, mut stop: oneshot::Receiver<()>) {
     let tuning = state.tuning.clone();
+    let tuned = state.cfg.as_ref().is_some_and(|c| c.tuning_file.is_some());
+    if tuned {
+        super::admission::monitor(tuning.clone(), &state.pressure);
+    }
+    let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let state = Arc::new(Mutex::new(state));
     tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
@@ -1063,7 +1119,10 @@ fn serve_state((listener, keys): Endpoint, state: ListenerState, mut stop: onesh
             io=listener.accept(),if tasks.len()<tuning.get().master_connections=>{
             let Ok((sock,_))=io else{break};
             let (s,k)=(state.clone(),keys.clone());
-            tasks.spawn(async move{let _=timeout(IDLE,handle(sock,k,s)).await;});
+            let clients=clients.clone();
+            let cap=tuning.get().master_connections;
+            let cap=if tuned { cap * 3 / 4 } else { cap };
+            tasks.spawn(async move{let _=timeout(IDLE,handle(sock,k,s,clients,cap)).await;});
             }
             }
         }

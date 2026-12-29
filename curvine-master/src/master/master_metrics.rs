@@ -168,6 +168,8 @@ impl ReadCacheReservationMetrics {
 }
 
 pub struct MasterMetrics {
+    #[cfg(feature = "read-through-poc")]
+    pub(crate) rt_samples: super::read_through::admission::Samples,
     pub(crate) rpc_request_total_count: Counter,
     pub(crate) rpc_request_total_time: Counter,
     pub(crate) follower_read_accepted_total: CounterVec,
@@ -312,6 +314,8 @@ impl MasterMetrics {
             30_000_000.0,
         ];
         let wm = Self {
+            #[cfg(feature="read-through-poc")]
+            rt_samples:Default::default(),
             rpc_request_total_count: m::new_counter(
                 "rpc_request_total_count",
                 "Number of rpc request",

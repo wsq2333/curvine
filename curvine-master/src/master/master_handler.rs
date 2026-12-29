@@ -1732,6 +1732,18 @@ impl MasterHandler {
             ctx.audit_log(response, used_us, self.conn_state.as_ref());
         }
 
+        #[cfg(feature = "read-through-poc")]
+        if matches!(
+            ctx.code,
+            RpcCode::OpenFile
+                | RpcCode::FileStatus
+                | RpcCode::ListStatus
+                | RpcCode::GetBlockLocations
+        ) {
+            self.metrics
+                .rt_samples
+                .observe(used_us.saturating_add(ctx.queue_us.unwrap_or_default()));
+        }
         let code_label = format!("{:?}", ctx.code);
         self.metrics.rpc_request_total_time.inc_by(used_us as i64);
         self.metrics.rpc_request_total_count.inc();
