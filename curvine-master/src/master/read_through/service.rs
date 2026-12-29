@@ -65,7 +65,6 @@ struct Prepared {
 
 struct Done {
     worker: u32,
-    until: Instant,
     id: String,
     session: String,
     inode: i64,
@@ -87,6 +86,8 @@ pub(crate) struct Control {
     worker: u32,
     session: String,
     registry: Option<Registry>,
+    tuning: Tuning,
+    done_expiry: std::collections::BTreeSet<(Instant, String)>,
     grants: Grants,
     active: HashMap<u32, Prepared>,
     done: HashMap<String, Done>,
@@ -103,6 +104,8 @@ impl Control {
             #[cfg(test)]
             admission_clock: None,
             registry: None,
+            tuning: Tuning::default(),
+            done_expiry: Default::default(),
             grants: Grants::new(MAX, LIFE).unwrap(),
             active: HashMap::new(),
             done: HashMap::new(),
@@ -196,6 +199,12 @@ impl Control {
     pub(crate) fn acquire(&mut self, r: &Request) -> Result<Reply> {
         let now = Instant::now();
         self.grants.expire(now);
+        let limits = self.tuning.get();
+        self.grants.capacity = limits.grants;
+        self.grants.use_ttl = std::time::Duration::from_secs(limits.grant_ttl_s as u64);
+        if limits.revision != 0 {
+            self.grants.byte_limit = limits.grant_mib << 20;
+        }
         let previous = self
             .grants
             .requests
@@ -288,7 +297,8 @@ impl Control {
         let now = Instant::now();
         self.grants.expire(now);
         let _time = rt::timer("prepare");
-        self.done.retain(|_, v| v.until > now);
+        self.expire_done(now);
+        let limits = self.tuning.get();
         let e = self.grants.entries.get(&q.ticket).ok_or(Why::RtStale)?;
         if !e.claimed
             || e.finished
@@ -299,13 +309,10 @@ impl Control {
         {
             return Err(Why::RtStale);
         }
-        let until = self
-            .grants
-            .expiry
-            .iter()
-            .find(|(_, t)| t == &q.ticket)
-            .ok_or(Why::RtStale)?
-            .0;
+        let until = e.until;
+        if now >= until {
+            return Err(Why::RtStale);
+        }
         if let Some(a) = self.active.get(&q.worker) {
             if a.ticket != q.ticket {
                 rt::event("writer_busy");
@@ -316,14 +323,15 @@ impl Control {
                 return Err(Why::RtStale);
             }
         } else {
-            if self.done.len() + self.active.len() >= MAX {
+            if self.done.len() + self.active.len() >= limits.done_records {
+                rt::event("done_full");
                 return Err(Why::RtBusy);
             }
             let view =
                 self.read_view(&e.request, &self.mount, q.worker, &q.session, self.scope()?)?;
             let a = self
                 .fs
-                .claim_fill(&view, &e.request)
+                .claim_fill_with_limits(&view, &e.request, Some(&limits))
                 .map_err(|_| Why::RtBusy)?;
             let allocated = self
                 .fs
@@ -583,7 +591,22 @@ impl Control {
 
     // Serialized with Commit and Status by the listener. Never retire a writer on
     // expiry, a missing replica, or the local pre-application of a rename.
+    fn expire_done(&mut self, now: Instant) {
+        for _ in 0..256 {
+            if self.done_expiry.first().is_none_or(|(at, _)| *at > now) {
+                break;
+            }
+            let (_, ticket) = self.done_expiry.pop_first().unwrap();
+            self.done.remove(&ticket);
+        }
+    }
     pub(crate) fn reconcile(&mut self) {
+        let now = Instant::now();
+        self.grants.expire(now);
+        self.expire_done(now);
+        rt::gauge("grants_used", self.grants.entries.len());
+        rt::gauge("grant_bytes", self.grants.charged);
+        rt::gauge("completed", self.done.len());
         if self.registry.is_none() {
             return;
         }
@@ -621,11 +644,11 @@ impl Control {
             "retired_unpublished"
         });
         rt::gauge("writers_active", self.active.len());
+        self.done_expiry.insert((a.until, a.ticket.clone()));
         self.done.insert(
             a.ticket,
             Done {
                 worker: a.attempt.worker(),
-                until: a.until,
                 id: a.attempt.id().to_owned(),
                 session: a.attempt.session.clone(),
                 inode: a.inode,
@@ -772,6 +795,7 @@ impl ListenerState {
                     mount,
                     cfg.topology.clone().ok_or(Why::RtInvalid)?,
                 ));
+                self.active.as_mut().unwrap().tuning = self.tuning.clone();
                 log::info!("read-through serving term={}", epoch.term);
             }
         }

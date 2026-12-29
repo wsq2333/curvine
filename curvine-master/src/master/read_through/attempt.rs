@@ -134,12 +134,14 @@ impl Attempts {
         Ok(())
     }
 
+    pub(crate) fn set_replay_limit(&mut self, limit: usize) {
+        self.replay_limit = limit;
+    }
     fn reap(&mut self, now: Instant) {
-        while self
-            .replay
-            .peek_lru()
-            .is_some_and(|(_, until)| *until <= now)
-        {
+        for _ in 0..256 {
+            if self.replay.peek_lru().is_none_or(|(_, until)| *until > now) {
+                break;
+            }
             self.replay.pop_lru();
         }
         self.owners.retain(|_, o| {

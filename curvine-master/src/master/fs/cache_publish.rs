@@ -368,6 +368,15 @@ impl MasterFilesystem {
     /// Local dispatcher for an already verified ReadView. Both steps share
     /// the namespace guard. A missing parent is never created by a fill.
     pub fn claim_fill(&self, v: &ReadView<'_>, r: &AcquireReadThroughRequest) -> FsResult<Attempt> {
+        self.claim_fill_with_limits(v, r, None)
+    }
+
+    pub(crate) fn claim_fill_with_limits(
+        &self,
+        v: &ReadView<'_>,
+        r: &AcquireReadThroughRequest,
+        limits: Option<&curvine_config::read_through_tuning::Limits>,
+    ) -> FsResult<Attempt> {
         let mut d = self.fs_dir.write();
         let epoch = self.fill_epoch(&d)?;
         d.check_writers(&self.worker_manager.read())?;
@@ -409,6 +418,9 @@ impl MasterFilesystem {
             || t.mount.fingerprint() != v.mount.fingerprint()
         {
             return Err(stale());
+        }
+        if let Some(limits) = limits {
+            t.attempts.set_replay_limit(limits.fill_replays);
         }
         t.attempts
             .acquire(Instant::now(), v, r, parent)
