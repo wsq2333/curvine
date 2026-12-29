@@ -254,7 +254,9 @@ impl Control {
 
     #[cfg(test)]
     pub(crate) fn expire_write(&mut self) {
-        self.active.as_mut().unwrap().until = Instant::now();
+        let a = self.active.as_mut().unwrap();
+        a.until = Instant::now();
+        self.fs.expire_writer(&a.attempt);
     }
 
     #[cfg(test)]
@@ -362,7 +364,7 @@ impl Control {
             }
         }
         // Sending a reply can fail after delivery. Never reset this bit.
-        if self.registry.is_some() && Instant::now() >= a.until {
+        if self.registry.is_some() && self.fs.authorize_writer(&a.attempt, a.until).is_err() {
             self.revoke_unissued();
             return Err(Why::RtStale);
         }
@@ -555,6 +557,7 @@ impl Control {
         if self.registry.is_none() {
             return;
         }
+        let _ = self.fs.check_fill_writers();
         let Some(a) = &self.active else { return };
         if !a.write_granted && Instant::now() >= a.until {
             self.revoke_unissued();

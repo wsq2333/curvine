@@ -720,22 +720,54 @@ fn read_through_lost_writable_response_still_pins_writer() {
     let ready = c.dispatch(WorkerMaster, &q).unwrap();
     assert!(ready.block.is_some());
     assert_eq!(c.dispatch(WorkerMaster, &q).unwrap().block, ready.block);
+    let next = prepared_request(&mut c, &fs, &m, 2);
+    let credit = balance(&fs);
     c.expire_write();
     assert_eq!(c.dispatch(WorkerMaster, &q), Err(Why::RtStale));
     c.reconcile();
-    let next = prepared_request(&mut c, &fs, &m, 2);
-    assert_eq!(c.dispatch(WorkerMaster, &next), Err(Why::RtBusy));
-    let cancel = RtControl {
-        op: RtAbandonPrepare as i32,
-        verified: None,
-        ..q
-    };
-    c.dispatch(WorkerMaster, &cancel).unwrap();
-    c.dispatch(WorkerMaster, &cancel).unwrap();
-    assert_eq!(
-        c.dispatch(WorkerMaster, &next).unwrap().prepare_pending,
-        Some(true)
-    );
+    let cancel = abandon(&q);
+    assert!(c.dispatch(WorkerMaster, &cancel).is_err());
+    assert!(c.dispatch(WorkerMaster, &next).is_err());
+    assert!(fs.poc_access(&m).unwrap().1);
+    assert!(fs.sweep_at(None, 8, i64::MAX).is_err());
+    assert_eq!(balance(&fs), credit);
+    assert!(fs.fs_dir.read().take_entries().is_empty());
+}
+
+#[test]
+fn read_through_unproven_exit_pauses_even_after_registration() {
+    for lost_owner in [true, false] {
+        let (mut log, fs, m) = logged();
+        let mut c = cluster_control(&fs, &m);
+        let q = prepared_request(&mut c, &fs, &m, 1);
+        c.dispatch(WorkerMaster, &q).unwrap();
+        log.apply(&fs);
+        let commit = receipt_for(q.clone(), c.dispatch(WorkerMaster, &q).unwrap());
+        let credit = balance(&fs);
+        if lost_owner {
+            drop(c);
+        } else {
+            fs.worker_manager
+                .write()
+                .worker_map
+                .workers
+                .get_mut(&q.worker)
+                .unwrap()
+                .worker_session_id = "new".into();
+            assert!(c.dispatch(WorkerMaster, &commit).is_err());
+        }
+        assert!(fs.sweep_at(None, 8, i64::MAX).is_err());
+        fs.worker_manager
+            .write()
+            .worker_map
+            .workers
+            .get_mut(&q.worker)
+            .unwrap()
+            .worker_session_id = "s".into();
+        assert!(fs.poc_access(&m).unwrap().1);
+        assert_eq!(balance(&fs), credit);
+        assert!(fs.fs_dir.read().take_entries().is_empty());
+    }
 }
 
 #[test]

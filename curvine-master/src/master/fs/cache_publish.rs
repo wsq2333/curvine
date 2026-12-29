@@ -107,6 +107,29 @@ impl FsDir {
         }
     }
 
+    fn check_writers(&mut self, wm: &WorkerManager) -> FsResult<()> {
+        let now = Instant::now();
+        let lost = self.fills.as_ref().is_some_and(|t| {
+            t.current.iter().any(|s| {
+                s.issued.is_some_and(|until| {
+                    now >= until
+                        || t.writers.get(&s.inode).is_none_or(|w| {
+                            w.attempt != s.marker.attempt
+                                || w.lease.strong_count() == 0
+                                || wm.get_worker(w.worker).is_none_or(|node| {
+                                    !node.is_live() || node.worker_session_id != w.session
+                                })
+                        })
+                })
+            })
+        });
+        if lost {
+            self.pause_fill("writable grant without writer exit proof");
+            return Err(stale());
+        }
+        Ok(())
+    }
+
     fn pause_fill(&mut self, reason: &'static str) {
         if let Some(t) = self.fills.as_mut() {
             if t.state == TrialState::Running && t.multi {
@@ -345,6 +368,7 @@ impl MasterFilesystem {
     pub fn claim_fill(&self, v: &ReadView<'_>, r: &AcquireReadThroughRequest) -> FsResult<Attempt> {
         let mut d = self.fs_dir.write();
         let epoch = self.fill_epoch(&d)?;
+        d.check_writers(&self.worker_manager.read())?;
         Self::check_fill_mount(&d, v.mount)?;
         self.check_path_length(v.target)?;
         let path = self.resolve_path(&d, v.target)?;
@@ -417,6 +441,8 @@ struct Stage {
     inode: i64,
     marker: Marker,
     block: Option<LocatedBlock>,
+    // Set before sending a writable reply. Only joined Abort or Seal clears it.
+    issued: Option<Instant>,
     sealed: Option<Receipt>,
 }
 
@@ -619,6 +645,7 @@ impl MasterFilesystem {
             inode,
             marker,
             block: None,
+            issued: None,
             sealed: None,
         });
         Ok(inode)
@@ -636,7 +663,16 @@ impl MasterFilesystem {
     /// Revocation is immediate. The task must also drop its capability after
     /// stopping the writer, before any deletion is scheduled.
     pub fn abort_stage(&self, a: &Attempt) -> FsResult<bool> {
-        Ok(self.fs_dir.write().trial()?.attempts.abort(a))
+        let mut d = self.fs_dir.write();
+        d.check_writers(&self.worker_manager.read())?;
+        let t = d.trial()?;
+        let aborted = t.attempts.abort(a);
+        if aborted {
+            if let Some(st) = t.current.as_mut().filter(|s| s.marker.attempt == a.id) {
+                st.issued = None;
+            }
+        }
+        Ok(aborted)
     }
 
     pub(in crate::master) fn abort_unissued(&self, a: &Attempt) -> FsResult<bool> {
@@ -646,10 +682,9 @@ impl MasterFilesystem {
         if !t.multi
             || t.attempts.epoch != epoch
             || t.attempts.generation() != a.object.generation()
-            || !t
-                .current
-                .as_ref()
-                .is_some_and(|s| s.marker.attempt == a.id && s.sealed.is_none())
+            || !t.current.as_ref().is_some_and(|s| {
+                s.marker.attempt == a.id && s.sealed.is_none() && s.issued.is_none()
+            })
         {
             return Ok(false);
         }
@@ -675,6 +710,7 @@ impl MasterFilesystem {
         let mut outcome = Sweep::default();
         let mut d = self.fs_dir.write();
         let epoch = self.fill_epoch(&d)?;
+        d.check_writers(&self.worker_manager.read())?;
         let t = d.cleanup_trial()?;
         if epoch != t.attempts.epoch {
             return Err(stale());
@@ -989,13 +1025,14 @@ impl MasterFilesystem {
         admit: impl FnOnce() -> FsResult<()>,
     ) -> FsResult<()> {
         let mut d = self.fs_dir.write();
+        let wm = self.worker_manager.read();
+        d.check_writers(&wm)?;
         let phase = self.check_attempt(&mut d, a)?;
         let src = d.stage_path(a)?;
         let mut n = src.get_last_inode().ok_or_else(stale)?;
         let t = d.trial()?;
         let st = t.current.as_ref().ok_or_else(stale)?;
         st.check_receipt(a, &r)?;
-        let wm = self.worker_manager.read();
         live(&wm, a)?;
         if phase == Phase::Sealed && st.sealed.as_ref() == Some(&r) {
             return Ok(());
@@ -1037,7 +1074,9 @@ impl MasterFilesystem {
         let result = (|| {
             let epoch = self.fill_epoch(&d)?;
             let t = d.trial()?;
-            t.current.as_mut().ok_or_else(stale)?.sealed = Some(r);
+            let st = t.current.as_mut().ok_or_else(stale)?;
+            st.sealed = Some(r);
+            st.issued = None;
             t.attempts
                 .advance(Instant::now(), epoch, a, Phase::Sealed)
                 .map_err(|_| stale())
@@ -1174,6 +1213,7 @@ impl MasterFilesystem {
         if d.trial()?.attempts.phase(now, epoch, a) != Ok(Phase::Sealed) {
             return Ok(Stale);
         }
+        d.check_writers(&wm)?;
         if let Some(p) = &d.trial()?.deletion {
             if !p.dispatched {
                 return Ok(Unknown);
@@ -1215,6 +1255,43 @@ impl MasterFilesystem {
 }
 
 impl MasterFilesystem {
+    pub(crate) fn check_fill_writers(&self) -> FsResult<()> {
+        let mut d = self.fs_dir.write();
+        d.check_writers(&self.worker_manager.read())
+    }
+
+    pub(crate) fn authorize_writer(&self, a: &Attempt, until: Instant) -> FsResult<()> {
+        let mut d = self.fs_dir.write();
+        let wm = self.worker_manager.read();
+        d.check_writers(&wm)?;
+        live(&wm, a)?;
+        if self.check_attempt(&mut d, a)? != Phase::Writing || Instant::now() >= until {
+            return Err(stale());
+        }
+        d.stage_path(a)?;
+        let st = d.trial()?.current.as_mut().ok_or_else(stale)?;
+        if st.issued.is_some_and(|old| old != until) {
+            return Err(stale());
+        }
+        st.issued = Some(until);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_writer(&self, a: &Attempt) {
+        if let Some(st) = self
+            .fs_dir
+            .write()
+            .trial()
+            .unwrap()
+            .current
+            .as_mut()
+            .filter(|s| s.marker.attempt == a.id && s.issued.is_some())
+        {
+            st.issued = Some(Instant::now());
+        }
+    }
+
     pub(crate) fn allocation_ready(&self, a: &Attempt, block: i64) -> FsResult<bool> {
         let mut d = self.fs_dir.write();
         if !d.trial()?.multi {
