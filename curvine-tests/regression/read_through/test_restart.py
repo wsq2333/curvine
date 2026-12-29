@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from bootstrap import Trial
-from restart import check_recovered, report_count, tail
+from restart import check_recovered, refusal, report_count, tail
 from runner import Sandbox
 
 
@@ -46,6 +46,17 @@ class RestartTests(unittest.TestCase):
         for index in range(1, len(expected)):
             with self.assertRaises(AssertionError):
                 check_recovered(expected, expected[:index] + ["4"] + expected[index + 1:])
+
+    def test_expiry_and_disconnect_are_not_restart_evidence(self):
+        for bad in ("refused claim 30000 0", "refused binding 30001 0", "refused eof 17 0",
+                    "refused timeout 18 0", "refused claim 12 1", "refused busy 23 0", ""):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                refusal(bad.split(), False)
+        for reason in ("claim", "binding"):
+            self.assertEqual(refusal(["refused", reason, "29999", "0"], False), (reason, 29999))
+        self.assertEqual(refusal("refused claim 30100 0".split(), True), ("claim", 30100))
+        with self.assertRaises(AssertionError):
+            refusal("refused claim 100 0".split(), True)
 
     def test_forced_exit_is_not_clean(self):
         for result in (-9, subprocess.TimeoutExpired("worker", 30)):

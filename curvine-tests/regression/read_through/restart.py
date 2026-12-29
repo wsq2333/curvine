@@ -8,7 +8,7 @@ import signal
 import time
 
 from bootstrap import terminate
-from origin import Origin
+from origin import Origin, single
 from reads import Acceptance
 from runner import Sandbox, check, wait_for
 
@@ -29,6 +29,16 @@ def report_count(text):
 def check_recovered(expected, actual):
     check(actual == expected and expected[0] == "complete",
           "original inode, block, length or worker changed")
+
+
+def refusal(tokens, expired):
+    check(len(tokens) == 4 and tokens[0] == "refused" and tokens[3] == "0",
+          "missing rejection or unexpected delivery")
+    check(tokens[1] in (("claim",) if expired else ("binding", "claim")),
+          "no authenticated rejection")
+    age = int(tokens[2])
+    check(age >= 0 and (age >= 30000) == expired, "BLOCKED: wrong ticket lifetime")
+    return tokens[1], age
 
 
 class Restart(Acceptance):
@@ -79,7 +89,53 @@ class Restart(Acceptance):
                     mode=mode, before=old, after=new,
                     full_report_blocks=reported() or None, visible=visible, journal=self.journal())
 
-    def exercise(self, mode):
+    def replay(self, mode, original, identity, expired):
+        path, size = "/root/unclaimed", 32779
+        self.fresh(path, size)
+        mark = len(self.source.events)
+        action = "expiry" if expired else "hold"
+        proc = self.box.start("holder", [self.probe, self.config("client", True),
+                                        action, path], capture=True)
+
+        def ready():
+            check(proc.poll() is None, "grant acquisition failed, see holder.log")
+            return self.box.path("grant.ready").exists()
+
+        try:
+            wait_for(ready, 8, "no held grant")
+            acquired = time.monotonic()
+            if not expired:
+                self.restart(mode, original, identity)
+            self.box.path("grant.resume").touch(exist_ok=False)
+            output, _ = proc.communicate(timeout=37 if expired else 31)
+            check(proc.returncode == 0, "grant probe failed, see holder.log")
+            lines = [line[3:].split() for line in output.decode().splitlines()
+                     if line.startswith("RT ")]
+            check(len(lines) == 1, "missing or ambiguous grant evidence")
+            reason, age = refusal(lines[0], expired)
+        finally:
+            self.box.stop("holder")
+
+        self.absent(path)
+        events = [e for e in self.source.events[mark:] if e["path"] == "/bucket" + path]
+        check([(e["method"], e["actor"]) for e in events] == [("HEAD", "holder")],
+              "unexpected origin access for held key")
+        self.report(path, phase=action, reason=reason, age_ms=age, gets=0, delivered=0)
+
+        # With the original Master a never-claimed ticket may reserve its
+        # path until expiry. Verify progress on another key before waiting.
+        self.hot(*original)
+        self.boundary(65539)
+        if mode == "worker" and not expired:
+            time.sleep(max(0, acquired + 30 - time.monotonic()))
+        self.absent(path)
+        mark = len(self.source.events)
+        result, _ = self.observed(path, size)
+        check(result == ["read", str(size), str(size)], "fresh grant did not proxy")
+        single(self.source.events[mark:], "worker", self.expected[path][0])
+        self.hot(path, size, self.wait_visible_complete(path, size))
+
+    def exercise(self, mode, hold=False):
         with self.monitor() as sink:
             original = self.bootstrap()
             self.hot(*original)
@@ -88,9 +144,12 @@ class Restart(Acceptance):
             obj = self.expected[path][0]
             self.report(path, phase="baseline", visible=visible, version=obj.version,
                         etag=obj.tag, journal=self.journal())
-            self.restart(mode, original, identity)
-            self.hot(*original)
-            self.boundary(65539)
+            if hold or mode == "expiry":
+                self.replay(mode, original, identity, mode == "expiry")
+            else:
+                self.restart(mode, original, identity)
+                self.hot(*original)
+                self.boundary(65539)
             check(not sink.attempts, "unexpected Transfer attempts")
 
 
@@ -99,8 +158,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server")
     parser.add_argument("probe")
-    parser.add_argument("mode", choices=("master", "worker", "both"))
+    parser.add_argument("mode", choices=("master", "worker", "both", "expiry"))
+    parser.add_argument("--hold", action="store_true", help="hold a real grant across restart")
     args = parser.parse_args()
     with Sandbox() as box, Origin(box) as origin:
-        Restart(box, origin, args.server, args.probe).exercise(args.mode)
-    print("PASS restart", args.mode)
+        Restart(box, origin, args.server, args.probe).exercise(args.mode, args.hold)
+    print("PASS", args.mode, "grant" if args.hold or args.mode == "expiry" else "restart")
