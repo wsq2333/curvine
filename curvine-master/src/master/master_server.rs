@@ -289,7 +289,15 @@ impl Master {
             .service()
             .conf
             .read_through_poc
-            .clone()
+            .as_ref()
+            .filter(|cfg| {
+                if cfg.topology.is_some() && rpc_server.service().conf.journal.ignore_reply_error {
+                    warn!("read-through disabled: cluster mode requires journal.ignore_reply_error=false");
+                    return false;
+                }
+                true
+            })
+            .cloned()
             .map(|cfg| {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 rpc_server.add_shutdown_hook(move || {

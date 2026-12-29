@@ -117,18 +117,26 @@ impl Control {
         c
     }
     fn scope(&self) -> Result<ReadThroughMiss> {
+        let (scope, paused) = self.inspect_scope()?;
+        if paused {
+            return Err(Why::RtStale);
+        }
+        Ok(scope)
+    }
+
+    fn inspect_scope(&self) -> Result<(ReadThroughMiss, bool)> {
         let term = serving_term(&self.fs.master_monitor).ok_or(Why::RtStale)?;
-        let generation = self
-            .fs
-            .poc_generation(&self.mount)
-            .map_err(|_| Why::RtStale)?;
-        Ok(ReadThroughMiss {
-            term,
-            generation,
-            block_size: self.mount.block_size(),
-            mount_id: self.mount.info().mount_id,
-            fingerprint: self.mount.fingerprint().into(),
-        })
+        let (generation, paused) = self.fs.poc_access(&self.mount).map_err(|_| Why::RtStale)?;
+        Ok((
+            ReadThroughMiss {
+                term,
+                generation,
+                block_size: self.mount.block_size(),
+                mount_id: self.mount.info().mount_id,
+                fingerprint: self.mount.fingerprint().into(),
+            },
+            paused,
+        ))
     }
 
     fn check_worker(&self, id: u32, session: &str) -> Result<()> {
@@ -157,8 +165,8 @@ impl Control {
         mount: &'a EligibleMount,
         worker: u32,
         session: &'a str,
+        scope: ReadThroughMiss,
     ) -> Result<ReadView<'a>> {
-        let scope = self.scope()?;
         if scope != req.miss {
             return Err(Why::RtStale);
         }
@@ -192,6 +200,21 @@ impl Control {
             .get(&(DOMAIN.into(), r.request_id))
             .and_then(|t| self.grants.entries.get(t));
         let fresh = previous.is_none();
+        let (scope, paused) = self.inspect_scope()?;
+        if paused {
+            if !fresh || r.miss != scope {
+                return Err(Why::RtStale);
+            }
+            curvine_config::read_through::ReadObject::resolve(
+                &self.mount,
+                scope.generation,
+                &r.path,
+                r.length,
+                &r.version,
+            )
+            .ok_or(Why::RtDenied)?;
+            return Err(Why::RtBypass);
+        }
         let (id, session) = match (&self.registry, previous) {
             (Some(reg), Some(e)) if reg.live(e.grant.worker, &e.grant.session, now) => {
                 (e.grant.worker, e.grant.session.clone())
@@ -202,7 +225,7 @@ impl Control {
         };
         self.check_worker(id, &session).map_err(|_| Why::RtBusy)?;
         let m = self.mount.clone();
-        let v = self.read_view(r, &m, id, &session)?;
+        let v = self.read_view(r, &m, id, &session, scope)?;
         let reply = v.acquire(&mut self.grants, Instant::now(), r);
         if fresh && reply.grant.is_some() {
             if let Some(reg) = &mut self.registry {
@@ -222,7 +245,7 @@ impl Control {
             .request
             .clone();
         let m = self.mount.clone();
-        let v = self.read_view(&req, &m, q.worker, &q.session)?;
+        let v = self.read_view(&req, &m, q.worker, &q.session, self.scope()?)?;
         v.claim(&mut self.grants, Instant::now(), ticket)?;
         let mut reply = ok();
         reply.request = Some(req);
@@ -272,7 +295,8 @@ impl Control {
             if self.done.len() >= MAX {
                 return Err(Why::RtBusy);
             }
-            let view = self.read_view(&e.request, &self.mount, q.worker, &q.session)?;
+            let view =
+                self.read_view(&e.request, &self.mount, q.worker, &q.session, self.scope()?)?;
             let a = self
                 .fs
                 .claim_fill(&view, &e.request)
@@ -583,8 +607,12 @@ impl Control {
             return Err(Why::RtDenied);
         }
         if op == RtSnapshot && role == Pair::ClientMaster {
+            let (scope, paused) = self.inspect_scope()?;
+            if paused {
+                return Err(Why::RtBypass);
+            }
             let mut r = ok();
-            r.scope = Some(self.scope()?);
+            r.scope = Some(scope);
             return Ok(r);
         }
         if role != Pair::WorkerMaster {
@@ -684,7 +712,11 @@ impl ListenerState {
                         );
                         self.blocked = true;
                     }
-                    Why::RtBypass
+                    if self.fs.paused_staging(cfg, epoch).unwrap_or(false) {
+                        Why::RtBypass
+                    } else {
+                        Why::RtStale
+                    }
                 })?;
                 if self.fs.serving_epoch().ok() != Some(epoch) {
                     return Err(Why::RtBypass);

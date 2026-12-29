@@ -44,8 +44,8 @@ def gauge(text, name):
     return int(float(values[0])) if len(values) == 1 else None
 
 
-def evidence(rule, point, pid):
-    check(rule["point"] == point and rule["action"] == {"type": "delay", "duration_ms": 10000}
+def evidence(rule, point, pid, delay=10000):
+    check(rule["point"] == point and rule["action"] == {"type": "delay", "duration_ms": delay}
           and rule["trigger"]["max_hits"] == 1, "wrong delay rule")
     counts = (rule["evaluations"], rule["matches"], rule["executions"])
     if counts == (0, 0, 0):

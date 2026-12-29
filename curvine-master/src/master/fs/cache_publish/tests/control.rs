@@ -737,3 +737,58 @@ fn read_through_lost_writable_response_still_pins_writer() {
         Some(true)
     );
 }
+
+#[test]
+fn read_through_only_verified_pause_allows_fresh_client_bypass() {
+    for deletion in [false, true] {
+        let (mut log, fs, m) = logged();
+        let mut c = cluster_control(&fs, &m);
+        let q = prepared_request(&mut c, &fs, &m, 1);
+        let (_, mut fresh) = read_request(&fs, &m, 2, 42, 2, "s");
+        let snap = RtControl {
+            op: RtSnapshot as i32,
+            protocol: q.protocol,
+            worker: 0,
+            ..Default::default()
+        };
+        assert!(c.dispatch(ClientMaster, &snap).is_ok());
+        if deletion {
+            let a = claim(&fs, &m, 50);
+            let old = allocate(&fs, &a);
+            log.apply(&fs);
+            drop(a);
+            log.dispatch(&fs, old.block);
+            fs.worker_manager
+                .write()
+                .worker_map
+                .workers
+                .get_mut(&1)
+                .unwrap()
+                .worker_session_id = "replacement".into();
+            assert!(fs.sweep_stages(None, 1).is_err());
+        } else {
+            assert!(c.dispatch(WorkerMaster, &q).unwrap().block.is_none());
+            fs.fs_dir
+                .write()
+                .check_fill_deadline(std::time::Instant::now() + Duration::from_secs(3600));
+        }
+        let credit = balance(&fs);
+        assert_eq!(c.dispatch(ClientMaster, &snap), Err(Why::RtBypass));
+        assert_eq!(c.acquire(&fresh), Err(Why::RtBypass));
+        assert_eq!(c.acquire(q.verified.as_ref().unwrap()), Err(Why::RtStale));
+        assert!(c.dispatch(WorkerMaster, &q).is_err());
+        fresh.miss.generation += 1;
+        assert_eq!(c.acquire(&fresh), Err(Why::RtStale));
+        fresh.miss.generation -= 1;
+        fresh.version = "invalid".into();
+        assert_eq!(c.acquire(&fresh), Err(Why::RtDenied));
+        assert_eq!(balance(&fs), credit);
+        fs.fs_dir.write().invalidate_mount(m.info().mount_id, None);
+        assert_eq!(c.dispatch(ClientMaster, &snap), Err(Why::RtStale));
+    }
+    let (fs, m) = setup();
+    let mut c = cluster_control(&fs, &m);
+    let (_, request) = read_request(&fs, &m, 1, 42, 1, "s");
+    fs.fs_dir.write().halt_fill();
+    assert_eq!(c.acquire(&request), Err(Why::RtStale));
+}

@@ -116,7 +116,7 @@ class Failover(Cluster):
                  for term in re.findall(r"became leader at term (\d+)", self.logs(name))]
         return max(terms, default=(0, ""))
 
-    def arm(self, node, point):
+    def arm(self, node, point, delay=10000):
         pid = self.box.children[node].pid
 
         def rule(body=None):
@@ -124,9 +124,9 @@ class Failover(Cluster):
                                     self.token, body))
 
         setup = {"point": point, "matcher": {"pid": pid}, "trigger": {"max_hits": 1},
-                 "action": {"type": "delay", "duration_ms": 10000}}
-        check(evidence(rule(setup), point, pid) is None, "stale fault")
-        return lambda: evidence(rule(), point, pid)
+                 "action": {"type": "delay", "duration_ms": delay}}
+        check(evidence(rule(setup), point, pid, delay) is None, "stale fault")
+        return lambda: evidence(rule(), point, pid, delay)
 
     def reconnect(self, stack):
         self.discovery = {}
@@ -174,6 +174,54 @@ class Failover(Cluster):
             path = f"/root/reconnect-{n}"
             self.hit(path, SIZE, *self.cold(path, SIZE))
         check(self.leader() == identity and not self.sink.attempts, "unexpected failover")
+
+    def journal_pause(self):
+        self.boot()
+        identity = self.leader()
+        hit = self.arm(identity[1], POINTS["apply"], 45000)
+        path = "/root/slow-apply"
+        self.fresh(path, SIZE)
+        check(self.call("read", path, SIZE, True) == ["read", str(SIZE), str(SIZE)],
+              "foreground stalled")
+        block = wait_for(hit, 5, "no pending allocation")
+        wait_for(lambda: "read-through paused: journal deadline" in self.logs(identity[1]),
+                 37, "fill not paused")
+        self.check_paused(identity, path)
+        self.report("journal-pause", block=block)
+
+    def session_pause(self):
+        self.boot()
+        identity = self.leader()
+        actor = min(self.ids, key=self.ids.get)
+        hit = self.arm(actor, POINTS["disk"], 32000)
+        path = "/root/expired-writer"
+        self.fresh(path, SIZE)
+        check(self.call("read", path, SIZE, True) == ["read", str(SIZE), str(SIZE)],
+              "foreground stalled")
+        block = wait_for(hit, 5, "disk fault missed")
+        retired = f"block={block} outcome=RtStaleResult"
+        wait_for(lambda: retired in self.logs(identity[1]), 40, "writer did not abort")
+        self.box.stop(actor)
+        self.launch(actor)
+        reasons = ("staging session changed", "deletion session lost")
+        wait_for(lambda: any("read-through paused: " + reason in self.logs(identity[1])
+                             for reason in reasons), 17, "missing session pause")
+        self.check_paused(identity, path)
+        self.report("session-pause", block=block)
+
+    def check_paused(self, identity, path):
+        key = "/root/after-pause"
+        self.fresh(key, SIZE)
+        marker = len(self.logs(identity[1]))
+        mark = len(self.source.events)
+        check(self.call("read", key, SIZE, True) == ["read", str(SIZE), "0"],
+              "paused read failed")
+        single(self.source.events[mark:], "sdk", self.expected[key][0])
+        check(self.leader() == identity, "unexpected election")
+        check("D4 granted" not in self.logs(identity[1])[marker:], "grant during pause")
+        check(not self.sink.attempts, "Transfer attempted")
+        self.absent(key)
+        self.absent(path)
 
     def lost_writer(self):
         self.boot()
@@ -304,7 +352,13 @@ if __name__ == "__main__":
     with Sandbox() as box, Origin(box) as source:
         t = Failover(box, source, *sys.argv[1:3])
         with t.monitor():
-            if sys.argv[3] == "reconnect":
+            if sys.argv[3] == "session":
+                t.session_pause()
+            elif sys.argv[3] == "pause":
+                t.journal_pause()
+            elif sys.argv[3] == "ignore":
+                t.boot(ignore_errors=True)
+            elif sys.argv[3] == "reconnect":
                 with ExitStack() as links:
                     t.reconnect(links)
             elif sys.argv[3] == "lost-writer":

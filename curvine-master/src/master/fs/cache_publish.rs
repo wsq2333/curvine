@@ -51,6 +51,8 @@ pub(crate) struct Trial {
     staging: String,
     root_id: Option<i64>,
     state: TrialState,
+    // Authorization to bypass only the fill, scoped to this mount generation.
+    paused_at: Option<u64>,
     #[cfg(test)]
     pub(super) fail_location_write: bool,
     deletion: Option<PendingDelete>,
@@ -101,7 +103,20 @@ impl FsDir {
             self.journal_writer
                 .fill_overdue(now, Duration::from_millis(t.ttl_ms as u64))
         }) {
-            self.halt_fill();
+            self.pause_fill("journal deadline");
+        }
+    }
+
+    fn pause_fill(&mut self, reason: &'static str) {
+        if let Some(t) = self.fills.as_mut() {
+            if t.state == TrialState::Running && t.multi {
+                t.revoke();
+                t.paused_at = Some(t.attempts.generation());
+                t.state = TrialState::Halted;
+                log::warn!("read-through paused: {}", reason);
+            } else if !t.multi {
+                self.halt_fill();
+            }
         }
     }
 
@@ -171,15 +186,49 @@ impl MasterFilesystem {
         Ok(mount)
     }
 
-    pub(crate) fn poc_generation(&self, mount: &EligibleMount) -> FsResult<u64> {
+    /// Revalidate a failed activation independently. A mount resolution
+    /// failure must never be treated as evidence of leftover staging.
+    pub(crate) fn paused_staging(
+        &self,
+        cfg: &curvine_config::read_through::PocConfig,
+        epoch: Epoch,
+    ) -> FsResult<bool> {
+        let d = self.fs_dir.read();
+        if self.fill_epoch(&d)? != epoch {
+            return Ok(false);
+        }
+        let info = d.get_mount_point(cfg.mount_id)?.ok_or_else(stale)?;
+        let mount = cfg.resolve(&info, &self.conf).map_err(|_| stale())?;
+        Self::check_fill_mount(&d, &mount)?;
+        let root = &mount.info().cv_path;
+        if self.mount_table.path_is_under_bind_view(root)
+            || self.mount_table.bind_view_source_ancestor(root)?.is_some()
+        {
+            return Ok(false);
+        }
+        let stage = raw(&d, &format!("{root}/{STAGING}"))?;
+        Ok(stage
+            .get_last_inode()
+            .is_some_and(|n| n.is_stage_root() && !n.children().is_empty()))
+    }
+
+    pub(crate) fn poc_access(&self, mount: &EligibleMount) -> FsResult<(u64, bool)> {
         let mut d = self.fs_dir.write();
         Self::check_fill_mount(&d, mount)?;
         let epoch = self.fill_epoch(&d)?;
-        let t = d.trial()?;
+        d.check_fill_deadline(Instant::now());
+        let t = d.fills.as_ref().ok_or_else(stale)?;
         if epoch != t.attempts.epoch || t.mount.fingerprint() != mount.fingerprint() {
             return Err(stale());
         }
-        Ok(t.attempts.generation())
+        let generation = t.attempts.generation();
+        match t.state {
+            TrialState::Running => Ok((generation, false)),
+            TrialState::Halted if t.multi && t.paused_at == Some(generation) => {
+                Ok((generation, true))
+            }
+            _ => Err(stale()),
+        }
     }
 
     #[cfg(test)]
@@ -255,6 +304,7 @@ impl MasterFilesystem {
             staging,
             root_id,
             state,
+            paused_at: None,
             #[cfg(test)]
             fail_location_write: false,
             deletion: None,
@@ -423,6 +473,7 @@ impl FsDir {
     pub(super) fn halt_fill(&mut self) {
         if let Some(t) = self.fills.as_mut() {
             t.revoke();
+            t.paused_at = None;
             t.state = TrialState::Halted;
         }
     }
@@ -727,7 +778,7 @@ impl MasterFilesystem {
                             owner.worker != loc.worker_id || owner.session != w.worker_session_id
                         }) {
                             drop(wm);
-                            d.halt_fill();
+                            d.pause_fill("staging session changed");
                             return Err(stale());
                         }
                         let replica = (b.id, loc.worker_id, w.worker_session_id.clone());
@@ -798,7 +849,7 @@ impl MasterFilesystem {
                 .get_worker(*worker)
                 .is_none_or(|w| !w.is_live() || w.worker_session_id != *session)
             {
-                d.halt_fill();
+                d.pause_fill("deletion session lost");
                 return Err(stale());
             }
             if !p.dispatched {

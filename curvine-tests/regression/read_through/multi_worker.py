@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import signal
+import socket
 import sys
 import time
 import threading
@@ -59,6 +60,8 @@ class Cluster(Acceptance):
         template = template.replace("1GB]data", f"1GB]{role}-data")
         if role != "client":
             template += '\n[master.log]\nlog_dir = "stdout"\n[worker.log]\nlog_dir = "stdout"\n'
+        if enabled and role in MASTERS and getattr(self, "ignore_errors", False):
+            template = template.replace("[journal]", "[journal]\nignore_reply_error = true")
         if enabled:
             template += f"""
 [read_through_poc]
@@ -107,7 +110,7 @@ workers = [{",".join(workers)}]
         ports = dict(tuple(map(int, x.split(":"))) for x in reply[1:])
         return {w: ports[self.nodes[w]["rpc"]] for w in WORKERS}
 
-    def boot(self):
+    def boot(self, ignore_errors=False):
         for n in MASTERS:
             self.launch(n, False)
         wait_for(lambda: self.call("members", optional=True), 60, "initial election")
@@ -126,6 +129,7 @@ workers = [{",".join(workers)}]
         for name, wid in self.ids.items():
             self.keys("client-worker", wid, ("client", name))
             self.keys("worker-master", wid, MASTERS + (name,))
+        self.ignore_errors = ignore_errors
         for name in MASTERS:
             self.launch(name)
         wait_for(lambda: self.call("members", optional=True), 60, "second election")
@@ -133,6 +137,13 @@ workers = [{",".join(workers)}]
             self.launch(name)
         check(wait_for(self.members, 60, "heartbeat") == self.ids, "worker identity changed")
         check(self.call("identity") == identity, "changed mount identity")
+        if ignore_errors:
+            wait_for(lambda: all("requires journal.ignore_reply_error=false" in self.logs(m)
+                                 for m in MASTERS), 10, "missing configuration rejection")
+            for m in MASTERS:
+                with socket.socket() as sock:
+                    check(sock.connect_ex((HOST, self.nodes[m]["private"])) != 0, "private listener active")
+            return
         wait_for(lambda: any("read-through serving" in self.logs(m) for m in MASTERS),
                  20, "missing leader")
         def registered():
