@@ -310,6 +310,24 @@ impl Control {
         if self.registry.is_some() && Instant::now() >= a.until {
             return Err(Why::RtStale);
         }
+        #[cfg(feature = "fault-injection")]
+        if self.registry.is_some() {
+            log::info!(
+                "D4 ready request={} term={} worker={} inode={} block={}",
+                e.request.request_id,
+                e.request.miss.term,
+                q.worker,
+                a.inode,
+                a.block.id
+            );
+            #[cfg(feature = "fault-injection")]
+            crate::fault_point! {
+            sync,
+            name: "master.read_through.after_add",
+            description: "Before releasing an applied allocation",
+            context: { "block_id" => a.block.id, "pid" => std::process::id() as i64 },
+            }
+        }
         reply.block = Some(a.block.clone());
         reply.attempt = Some(a.attempt.id().into());
         reply.remaining_ms = Some(
@@ -445,6 +463,13 @@ impl Control {
                         return Err(Why::RtStale);
                     }
                     a.receipt = Some(r.clone());
+                    #[cfg(feature = "fault-injection")]
+                    crate::fault_point! {
+                    sync,
+                    name: "master.read_through.after_seal",
+                    description: "After sealing the stage and before publication",
+                    context: { "block_id" => r.block, "pid" => std::process::id() as i64 },
+                    }
                 }
             }
             if a.receipt.is_none() {
@@ -473,6 +498,13 @@ impl Control {
 
     fn retire(&mut self, result: Pub) {
         let a = self.active.take().expect("validated active attempt");
+        #[cfg(feature = "fault-injection")]
+        log::info!(
+            "D4 retired worker={} block={} outcome={:?}",
+            a.attempt.worker(),
+            a.block.id,
+            result
+        );
         self.done.insert(
             a.ticket,
             Done {
@@ -524,6 +556,12 @@ impl Control {
             let mut r = ok();
             r.scope = Some(self.scope()?);
             if let Some(reg) = &mut self.registry {
+                #[cfg(feature = "fault-injection")]
+                log::info!(
+                    "D4 registered worker={} term={}",
+                    q.worker,
+                    r.scope.as_ref().unwrap().term
+                );
                 reg.refresh(q.worker, &q.session, Instant::now())
             } else {
                 self.session.clone_from(&q.session);
@@ -639,6 +677,8 @@ async fn handle(
     let answer = match RpcCode::from(msg.code()) {
         RpcCode::AcquireReadThrough if role == Pair::ClientMaster => {
             let r = msg.parse_header::<Request>().ok()?;
+            #[cfg(feature = "fault-injection")]
+            let r_id = r.request_id;
             let reply = tokio::task::spawn_blocking(move || {
                 let mut guard = state.try_lock().ok_or(Why::RtBusy)?;
                 let reply = guard.ready()?.acquire(&r)?;
@@ -653,6 +693,22 @@ async fn handle(
                 outcome: why as i32,
                 grant: None,
             });
+            #[cfg(feature = "fault-injection")]
+            if let Some(g) = &reply.grant {
+                log::info!(
+                    "D4 granted request={} term={} worker={}",
+                    r_id,
+                    g.term,
+                    g.worker
+                );
+                #[cfg(feature = "fault-injection")]
+                crate::fault_point! {
+                async,
+                name: "master.read_through.after_grant",
+                description: "After issuing a grant and before response",
+                context: { "block_id" => i64::from(g.worker), "pid" => std::process::id() as i64 },
+                }
+            }
             MessageBuilder::success_with_header(&msg, reply).build()
         }
         RpcCode::ReadThroughControl => {

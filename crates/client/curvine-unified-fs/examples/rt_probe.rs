@@ -240,6 +240,15 @@ fn main() -> CommonResult<()> {
                 .await?;
                 println!("RT mounted");
             }
+            "members" => {
+                let info = cv.get_filesystem_info().await?;
+                let entries = info
+                    .live_workers
+                    .iter()
+                    .map(|w| format!("{}:{}", w.address.rpc_port, w.address.worker_id))
+                    .collect::<Vec<_>>();
+                println!("RT members {}", entries.join(" "));
+            }
             "online" => {
                 let info = cv.get_filesystem_info().await?;
                 let [worker] = &info.live_workers[..] else {
@@ -285,6 +294,20 @@ fn main() -> CommonResult<()> {
                     );
                 }
             },
+            "offset" | "partial" => {
+                let expected = std::fs::read(&args[4])?;
+                let mut reader = Box::pin(client.open(&path)).await?;
+                let start = if action == "offset" { 17 } else { 0 };
+                if start != 0 {
+                    reader.seek(start as i64).await?;
+                }
+                let mut buf = [0u8; 1024];
+                let n = reader.read(&mut buf).await?;
+                assert!(n > 0);
+                assert_eq!(&buf[..n], &expected[start..start + n]);
+                reader.complete().await?;
+                println!("RT prefix {action}");
+            }
             "read" | "observe" => {
                 let expected = std::fs::read(&args[5])?;
                 assert_eq!(expected.len(), args[4].parse::<usize>()?);

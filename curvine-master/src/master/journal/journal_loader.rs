@@ -436,9 +436,38 @@ impl JournalLoader {
                 "entries" => batch_len as i64,
             },
         }
+        #[cfg(all(feature = "read-through-poc", feature = "fault-injection"))]
+        for mutation in &fills {
+            if let JournalEntry::AddBlock(b) = mutation {
+                if let [block] = b.blocks.as_slice() {
+                    #[cfg(feature = "fault-injection")]
+                    crate::fault_point! {
+                    sync,
+                    name: "master.read_through.before_add_apply",
+                    description: "Before advancing the AddBlock applied watermark",
+                    context: { "block_id" => block.id, "pid" => std::process::id() as i64 },
+                    }
+                }
+            }
+        }
         self.set_applied(applied)?;
         #[cfg(feature = "read-through-poc")]
         for mutation in fills {
+            #[cfg(feature = "fault-injection")]
+            if let JournalEntry::AddBlock(b) = &mutation {
+                if let [block] = b.blocks.as_slice() {
+                    if let Some([loc]) = block.locs.as_deref() {
+                        log::info!(
+                            "D4 applied term={} op={} index={} worker={} block={}",
+                            entry.term,
+                            b.op_id,
+                            entry.index,
+                            loc.worker_id,
+                            block.id
+                        );
+                    }
+                }
+            }
             self.fill_writer.applied_fill(&mutation, entry.term);
         }
         crate::fault_point! {

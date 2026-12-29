@@ -1,0 +1,228 @@
+# Copyright 2026 Curvine Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""One fresh 3M/4W cluster per leader failure. Kill only the owned child on confirmed hit."""
+import json
+import re
+import signal
+import select
+import socket
+import socketserver
+import threading
+from contextlib import ExitStack
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from bootstrap import terminate
+from crash import evidence, fetch
+from multi_worker import Cluster, MASTERS
+from origin import Origin, single
+from runner import HOST, Sandbox, check, wait_for
+
+POINTS = {"grant": "master.read_through.after_grant",
+          "apply": "master.read_through.before_add_apply",
+          "ready": "master.read_through.after_add",
+          "disk": "worker.read_through.disk_open",
+          "close": "worker.read_through.before_commit",
+          "seal": "master.read_through.after_seal",
+          "published": "master.read_through.before_published_reply"}
+SIZE = 131101
+
+
+class Link(socketserver.BaseRequestHandler):
+    """Bidirectional loopback relay. Only fixture Raft links pass through it."""
+    def handle(self):
+        blocked = self.server.blocked
+        if blocked.is_set():
+            return
+        try:
+            with socket.create_connection((HOST, self.server.target), timeout=1) as peer:
+                dest = {self.request: peer, peer: self.request}
+                while not blocked.is_set():
+                    readable, _, _ = select.select(list(dest), [], [], 0.05)
+                    for src in readable:
+                        chunk = src.recv(65536)
+                        if not chunk or blocked.is_set():
+                            return
+                        dest[src].sendall(chunk)
+        except OSError:
+            return
+
+
+class Failover(Cluster):
+    links = None
+
+    def config(self, role, enabled, batch=False):
+        path = super().config(role, enabled, batch)
+        if role in MASTERS and self.links:
+            text = path.read_text()
+            for (src, dst), link in self.links.items():
+                if src == role:
+                    text = text.replace(f'port={self.nodes[dst]["log"]}}}',
+                                        f'port={link.server_address[1]}}}')
+            path.write_text(text)
+        return path
+
+    def partition(self, stack):
+        self.links = {}
+        for src in MASTERS:
+            for dst in MASTERS:
+                if src == dst:
+                    continue
+                link = stack.enter_context(socketserver.ThreadingTCPServer((HOST, 0), Link))
+                link.daemon_threads = True
+                link.target = self.nodes[dst]["log"]
+                link.blocked = threading.Event()
+                self.links[src, dst] = link
+                threading.Thread(target=link.serve_forever, args=(0.1,), daemon=True).start()
+                stack.callback(link.shutdown)
+        self.boot()
+        original = self.leader()[1]
+        for i in range(8):
+            term, old = self.leader()
+            for edge, link in self.links.items():
+                if old in edge:
+                    link.blocked.set()
+            wait_for(lambda: self.leader()[0] > term, 30, "no majority election")
+            newterm, new = self.leader()
+            check(new != old, "isolated node elected")
+            wait_for(lambda: f"read-through serving term={newterm}" in self.logs(new),
+                     12, "standby did not activate")
+            for link in self.links.values():
+                link.blocked.clear()
+            wait_for(lambda: self.members() == self.ids, 15, "membership after healing")
+            wait_for(lambda: all(f"D4 registered worker={wid} term={newterm}" in self.logs(new)
+                                 for wid in self.ids.values()), 14, "missing new registrations")
+            key = f"/root/reentry-{i}"
+            evidence = self.cold(key, SIZE)
+            self.hit(key, SIZE, *evidence)
+            self.report("partition", old=old, new=new, term=term, newterm=newterm)
+            if original == new:
+                check(not self.sink.attempts, "Transfer attempted")
+                return
+            time.sleep(2)
+        raise AssertionError("BLOCKED: original peer never re-elected")
+
+    def leader(self):
+        terms = [(int(term), name) for name in MASTERS if name in self.box.children
+                 for term in re.findall(r"became leader at term (\d+)", self.logs(name))]
+        return max(terms, default=(0, ""))
+
+    def arm(self, node, point):
+        pid = self.box.children[node].pid
+
+        def rule(body=None):
+            return json.loads(fetch(self.nodes[node]["web"], "/api/v1/debug/faults/rules/crash",
+                                    self.token, body))
+
+        setup = {"point": point, "matcher": {"pid": pid}, "trigger": {"max_hits": 1},
+                 "action": {"type": "delay", "duration_ms": 10000}}
+        check(evidence(rule(setup), point, pid) is None, "stale fault")
+        return lambda: evidence(rule(), point, pid)
+
+    def scenario(self, cut):
+        self.boot()
+        term, old = self.leader()
+        check(term > 0 and f"read-through serving term={term}" in self.logs(old), "wrong leader")
+        target = min(self.ids, key=self.ids.get) if cut in ("disk", "close") else old
+        check_hit = self.arm(target, POINTS[cut])
+        path = "/root/fault"
+        self.fresh(path, SIZE)
+        mark = len(self.source.events)
+        with ThreadPoolExecutor(1) as pool:
+            start = time.monotonic()
+            read = pool.submit(self.call, "read", path, SIZE, True)
+            block = wait_for(check_hit, 6, "fault not reached")
+            if cut != "grant":
+                result = read.result(timeout=2)
+                check(result == ["read", str(SIZE), str(SIZE)], "foreground stalled")
+            proc = self.box.children[old]
+            check(proc.poll() is None and time.monotonic() - start < 9, "fault window missed")
+            proc.kill()
+            check(proc.wait(4) == -signal.SIGKILL, "leader kill not confirmed")
+            self.box.stop(old)
+            result = read.result(timeout=6)
+            actor = "sdk" if cut == "grant" else min(self.ids, key=self.ids.get)
+            single(self.source.events[mark:], actor, self.expected[path][0])
+        wait_for(lambda: self.leader()[0] > term, 25, "no election")
+        newterm, new = self.leader()
+        dirty = cut not in ("grant", "published")
+        signal_text = "read-through paused:" if dirty else f"read-through serving term={newterm}"
+        wait_for(lambda: signal_text in self.logs(new), 12, "unexpected admission state")
+        check(wait_for(self.members, 15, "heartbeat missing") == self.ids, "membership changed")
+        start = time.monotonic()
+        if cut == "published":
+            self.worker = self.ids[actor]
+            seen = self.wait_visible_complete(path, SIZE)
+            check(int(seen[2]) == block, "new block on takeover")
+            self.hit(path, SIZE, actor, seen)
+        else:
+            self.absent(path)
+        if dirty:
+            key = "/root/paused"
+            self.fresh(key, SIZE)
+            mark = len(self.source.events)
+            result = self.call("read", key, SIZE, True)
+            check(result == ["read", str(SIZE), "0"], "dirty mount accepted write")
+            single(self.source.events[mark:], "sdk", self.expected[key][0])
+            self.absent(key)
+        else:
+            # Do not reuse a bypassed target as proof of a successful new fill.
+            wait_for(lambda: self.recovered(start), 15, "new fill failed")
+        elapsed = time.monotonic() - start
+        check(dirty or elapsed < 15, "slow clean recovery")
+        cursor = len(self.logs(old))
+        self.launch(old)
+        wait_for(lambda: "start master actor" in self.logs(old)[cursor:].lower()
+                 or "master_actor.rs" in self.logs(old)[cursor:], 12, "old master restart")
+        time.sleep(max(3, 12 - (time.monotonic() - start)))
+        check(self.box.children[old].poll() is None, "old master exited")
+        if cut == "published":
+            self.worker = self.ids[actor]
+            self.unchanged(path, SIZE, seen)
+        else:
+            self.absent(path)
+        check(not self.sink.attempts, "Transfer attempted")
+        self.report(cut, old=old, new=new, term=term, newterm=newterm, fault_id=block,
+                    paused=dirty, seconds=round(elapsed, 3))
+
+    def recovered(self, start):
+        path = f"/root/recover-{time.monotonic_ns()}"
+        self.fresh(path, SIZE)
+        mark = len(self.source.events)
+        res = self.call("read", path, SIZE, True)
+        if res == ["read", str(SIZE), "0"]:
+            single(self.source.events[mark:], "sdk", self.expected[path][0])
+            self.absent(path)
+            time.sleep(0.25)
+            return False
+        check(res == ["read", str(SIZE), str(SIZE)], "partial read")
+        actor = next(e["actor"] for e in self.source.events[mark:] if e["method"] == "GET")
+        single(self.source.events[mark:], actor, self.expected[path][0])
+        self.worker = self.ids[actor]
+        # A previous writer may still own its local permit after losing a reply.
+        # Count this as a missed fill. Only a verified new publication is recovery.
+        limit = min(time.monotonic() + 1, start + 15)
+        seen = self.visible_complete(path, SIZE)
+        while not seen and time.monotonic() < limit:
+            time.sleep(0.1)
+            seen = self.visible_complete(path, SIZE)
+        if not seen:
+            self.report("missed-fill", actor=actor)
+            return False
+        self.hit(path, SIZE, actor, seen)
+        return True
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
+    with Sandbox() as box, Origin(box) as source:
+        t = Failover(box, source, *sys.argv[1:3])
+        with t.monitor():
+            if sys.argv[3] == "partition":
+                with ExitStack() as links:
+                    t.partition(links)
+            else:
+                t.scenario(sys.argv[3])
+            print("PASS", sys.argv[3], flush=True)

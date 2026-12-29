@@ -103,6 +103,14 @@ impl Fill {
             }
             check()?;
             let mut writer = store.open_writer(&pending, 0)?;
+            #[cfg(feature = "fault-injection")]
+            crate::fault_point! {
+            sync,
+            name: "worker.read_through.disk_open",
+            description: "Staged block is open but incomplete",
+            context: { "block_id" => block.id, "pid" => std::process::id() as i64 },
+            }
+
             let written = (|| -> FsResult<()> {
                 self.consume(|pos, data| {
                     if writer.block_pos() != pos {

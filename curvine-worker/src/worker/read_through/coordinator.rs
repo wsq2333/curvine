@@ -133,6 +133,8 @@ pub(super) async fn write(
         description: "After disk close with the fill permit held, before the first Commit",
         context: { "block_id" => meta.id(), "pid" => std::process::id() as i64 },
     }
+    #[cfg(feature = "fault-injection")]
+    log::info!("D4 receipt worker={} block={}", worker, meta.id());
     let mut answer = peer.call(prepare.clone()).await;
     let mut status = prepare.clone();
     status.op = RtOp::RtStatus as i32;
@@ -140,7 +142,11 @@ pub(super) async fn write(
     let mut replayed = false;
     while Instant::now() < deadline {
         match answer {
-            Ok(ref msg) if msg.publication == Some(RtPublication::RtPublished as i32) => return,
+            Ok(ref msg) if msg.publication == Some(RtPublication::RtPublished as i32) => {
+                #[cfg(feature = "fault-injection")]
+                log::info!("D4 published worker={} block={}", worker, meta.id());
+                return;
+            }
             Ok(ref msg)
                 if msg
                     .publication
