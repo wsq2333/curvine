@@ -390,6 +390,7 @@ fn read_through_prepare_waits_for_exact_add_block() {
 fn cluster_control(fs: &MasterFilesystem, m: &EligibleMount) -> Control {
     use curvine_config::read_through::{Topology, WorkerEndpoint};
     multi_workers(fs);
+    fs.fs_dir.write().trial().unwrap().attempts.set_limit(4);
     let topology = Topology {
         cluster: "test".into(),
         masters: vec![],
@@ -480,7 +481,7 @@ fn read_through_reentry_requires_clean_applied_epoch() {
                 1,
                 Duration::from_secs(30),
                 TrialState::Running,
-                true,
+                Some(4),
             )
         };
         assert!(start().is_err());
@@ -555,7 +556,7 @@ fn read_through_restore_fences_old_allocation() {
     assert!(fs.allocation_ready(&a, b.block).is_err());
     assert!(fs.seal_stage(&a, b).is_err());
     assert!(fs
-        .install_trial(m, 1, Duration::from_secs(30), TrialState::Running, true)
+        .install_trial(m, 1, Duration::from_secs(30), TrialState::Running, Some(4))
         .is_err());
     assert!(!fs.exists("/cache/object").unwrap());
 }
@@ -629,7 +630,11 @@ fn read_through_reconcile_requires_exact_rename_without_status() {
         log.apply_ops(wrong);
         c.reconcile();
         let next = prepared_request(&mut c, &fs, &m, 2);
-        assert_eq!(c.dispatch(WorkerMaster, &next), Err(Why::RtBusy));
+        assert_eq!(
+            fs.fill_phase(c.writer(q.worker)).unwrap(),
+            Phase::Publishing
+        );
+        assert_ne!(q.worker, next.worker);
         log.apply_ops(ops);
         if lost_session {
             fs.worker_manager
@@ -725,7 +730,11 @@ fn read_through_lost_writable_response_still_pins_writer() {
     c.expire_write();
     assert_eq!(c.dispatch(WorkerMaster, &q), Err(Why::RtStale));
     c.reconcile();
-    let cancel = abandon(&q);
+    let cancel = RtControl {
+        op: RtAbandonPrepare as i32,
+        verified: None,
+        ..q
+    };
     assert!(c.dispatch(WorkerMaster, &cancel).is_err());
     assert!(c.dispatch(WorkerMaster, &next).is_err());
     assert!(fs.poc_access(&m).unwrap().1);
@@ -895,4 +904,294 @@ fn read_through_attempts_keep_mount_fences_with_independent_workers() {
     assert!(fs.claim_fill(&v, &q).is_err());
     q.request_id = 3;
     assert!(fs.claim_fill(&v, &q).is_ok());
+}
+
+fn four_pending(c: &mut Control, fs: &MasterFilesystem, m: &EligibleMount) -> Vec<RtControl> {
+    (1..=4)
+        .map(|id| {
+            let p = prepared_request(c, fs, m, id);
+            assert_eq!(p.worker, id as u32);
+            assert_eq!(
+                c.dispatch(WorkerMaster, &p).unwrap().prepare_pending,
+                Some(true)
+            );
+            p
+        })
+        .collect()
+}
+
+fn balances(fs: &MasterFilesystem) -> [i64; 4] {
+    let wm = fs.worker_manager.read();
+    std::array::from_fn(|i| wm.get_worker(i as u32 + 1).unwrap().scheduled_bytes)
+}
+
+#[test]
+fn read_through_four_parallel_writers_and_independent_delete_ack() {
+    use curvine_proto::RtPublication::*;
+    let (mut log, fs, m) = logged();
+    let mut c = cluster_control(&fs, &m);
+    let pending = four_pending(&mut c, &fs, &m);
+    log.apply(&fs);
+    let writes: Vec<_> = pending
+        .into_iter()
+        .map(|p| {
+            let r = c.dispatch(WorkerMaster, &p).unwrap();
+            let block = r.block.as_ref().unwrap().id;
+            assert!(fs
+                .worker_manager
+                .read()
+                .get_worker(p.worker)
+                .unwrap()
+                .scheduled_blocks
+                .contains_key(&block));
+            receipt_for(p, r)
+        })
+        .collect();
+    let fifth = prepared_request(&mut c, &fs, &m, 5);
+    assert_eq!(c.dispatch(WorkerMaster, &fifth), Err(Why::RtBusy));
+    assert_eq!(balances(&fs), [m.block_size(); 4]);
+    let mut wrong = writes[0].clone();
+    wrong.receipt = writes[1].receipt.clone();
+    assert!(c.dispatch(WorkerMaster, &wrong).is_err());
+    let abort = RtControl {
+        op: RtAbort as i32,
+        ..status(&writes[0])
+    };
+    c.dispatch(WorkerMaster, &abort).unwrap();
+    let old = writes[0].receipt.as_ref().unwrap().block;
+    let ordinary = 12345;
+    {
+        let mut wm = fs.worker_manager.write();
+        let w = wm.worker_map.workers.get_mut(&1).unwrap();
+        w.schedule_bytes(ordinary);
+        w.bind_scheduled_block(99, ordinary);
+    }
+    assert!(fs.sweep_at(None, 32, i64::MAX).unwrap().waiting > 0);
+    for i in [3, 1, 2] {
+        assert_eq!(
+            c.dispatch(WorkerMaster, &writes[i]).unwrap().publication,
+            Some(RtUnknown as i32)
+        );
+    }
+    let ops = fs.fs_dir.read().take_entries();
+    assert_eq!(
+        ops.iter()
+            .filter(|e| matches!(e, JournalEntry::Rename(_)))
+            .count(),
+        3
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|e| matches!(e, JournalEntry::Delete(_)))
+            .count(),
+        1
+    );
+    log.apply_ops(ops);
+    fs.sweep_at(None, 32, i64::MAX).unwrap();
+    fs.worker_manager.write().deleted_block(2, old);
+    assert_eq!(balance(&fs), m.block_size() + ordinary);
+    assert_eq!(
+        c.dispatch(WorkerMaster, &fifth).unwrap().prepare_pending,
+        Some(true)
+    );
+    log.apply(&fs);
+    let next = receipt_for(fifth.clone(), c.dispatch(WorkerMaster, &fifth).unwrap());
+    c.dispatch(WorkerMaster, &abort).unwrap();
+    for _ in 0..2 {
+        fs.worker_manager.write().deleted_block(1, old);
+    }
+    assert_eq!(fs.sweep_at(None, 32, i64::MAX).unwrap().removed, 1);
+    assert_eq!(balances(&fs), [m.block_size() + ordinary, 42, 42, 42]);
+    c.reconcile();
+    for i in [2, 3, 1] {
+        assert_eq!(
+            c.dispatch(WorkerMaster, &status(&writes[i]))
+                .unwrap()
+                .publication,
+            Some(RtPublished as i32)
+        );
+    }
+    c.dispatch(WorkerMaster, &next).unwrap();
+    log.apply(&fs);
+    c.reconcile();
+    assert_eq!(balances(&fs), [42 + ordinary, 42, 42, 42]);
+    assert!(fs.file_status("/cache/1").is_err());
+    for id in 2..=5 {
+        assert!(fs.file_status(format!("/cache/{id}")).unwrap().is_complete);
+    }
+}
+
+#[test]
+fn read_through_lost_peer_fences_seal_rename_grant_and_cleanup() {
+    for first_sweep in [false, true] {
+        let (mut log, fs, m) = logged();
+        let mut c = cluster_control(&fs, &m);
+        let pending = four_pending(&mut c, &fs, &m);
+        let mut ops = fs.fs_dir.read().take_entries();
+        let late=ops.remove(ops.iter().position(|e|matches!(e, JournalEntry::AddBlock(b) if b.blocks[0].locs.as_ref().unwrap()[0].worker_id==3)).unwrap());
+        log.apply_ops(ops);
+        let mut ready = |i: usize| {
+            receipt_for(
+                pending[i].clone(),
+                c.dispatch(WorkerMaster, &pending[i]).unwrap(),
+            )
+        };
+        let a = ready(0);
+        let b = ready(1);
+        let d = ready(3);
+        let receipt = b.receipt.as_ref().unwrap();
+        fs.seal_stage(
+            c.writer(2),
+            Receipt {
+                block: receipt.block,
+                worker: 2,
+                session: "s".into(),
+                storage: StorageType::Ssd,
+                offset: 0,
+                contiguous: 42,
+                eof: true,
+                closed: true,
+                etag: receipt.etag.clone(),
+                ufs_mtime: 123,
+            },
+        )
+        .unwrap();
+        log.apply(&fs);
+        let before = balances(&fs);
+        fs.worker_manager
+            .write()
+            .worker_map
+            .workers
+            .get_mut(&1)
+            .unwrap()
+            .worker_session_id = "new".into();
+        if first_sweep {
+            assert!(fs.sweep_at(None, 32, i64::MAX).is_err());
+        }
+        if first_sweep {
+            assert_eq!(fs.publish_stage(c.writer(2)).unwrap(), Publication::Unknown);
+        } else {
+            assert!(fs.publish_stage(c.writer(2)).is_err());
+        }
+        assert!(fs.sweep_at(None, 32, i64::MAX).is_err());
+        assert!(fs.poc_access(&m).unwrap().1);
+        log.apply_ops(vec![late]);
+        fs.worker_manager
+            .write()
+            .worker_map
+            .workers
+            .get_mut(&1)
+            .unwrap()
+            .worker_session_id = "s".into();
+        for q in [
+            &pending[2],
+            &a,
+            &b,
+            &d,
+            &status(&a),
+            &RtControl {
+                op: RtAbort as i32,
+                ..status(&a)
+            },
+            &RtControl {
+                op: RtFinish as i32,
+                ..status(&a)
+            },
+            &RtControl {
+                op: RtRegister as i32,
+                ..a.clone()
+            },
+        ] {
+            assert!(c.dispatch(WorkerMaster, q).is_err());
+        }
+        c.reconcile();
+        assert_eq!(before, balances(&fs));
+        assert!(fs.poc_access(&m).unwrap().1);
+        assert!(fs.fs_dir.read().take_entries().is_empty());
+        for id in 1..=4 {
+            assert!(fs.file_status(format!("/cache/{id}")).is_err());
+        }
+    }
+}
+
+#[test]
+fn read_through_four_way_retirement_survives_late_cancel_and_lost_reply() {
+    let (mut log, fs, m) = logged();
+    let mut c = cluster_control(&fs, &m);
+    let pending = four_pending(&mut c, &fs, &m);
+    let cancel = RtControl {
+        op: RtAbandonPrepare as i32,
+        verified: None,
+        ..pending[0].clone()
+    };
+    c.dispatch(WorkerMaster, &cancel).unwrap();
+    log.apply(&fs);
+    let next = prepared_request(&mut c, &fs, &m, 5);
+    assert_eq!(next.worker, 1);
+    c.dispatch(WorkerMaster, &next).unwrap();
+    log.apply(&fs);
+    c.dispatch(WorkerMaster, &cancel).unwrap();
+    let mut writes = vec![];
+    for p in [&next, &pending[1], &pending[2], &pending[3]] {
+        writes.push(receipt_for(p.clone(), c.dispatch(WorkerMaster, p).unwrap()));
+    }
+    let mut mismatch = status(&writes[0]);
+    mismatch.attempt = writes[1].attempt.clone();
+    mismatch.op = RtAbort as i32;
+    assert!(c.dispatch(WorkerMaster, &mismatch).is_err());
+    c.dispatch(WorkerMaster, &writes[0]).unwrap();
+    log.apply(&fs);
+    c.reconcile();
+    c.reconcile();
+    assert!(fs.file_status("/cache/5").unwrap().is_complete);
+    assert!(fs.fs_dir.read().take_entries().is_empty());
+    for q in &writes[1..] {
+        c.dispatch(WorkerMaster, q).unwrap();
+    }
+    log.apply(&fs);
+    c.reconcile();
+    assert_eq!(balances(&fs), [m.block_size() + 42, 42, 42, 42]);
+    for id in 2..=5 {
+        assert!(fs.file_status(format!("/cache/{id}")).unwrap().is_complete);
+    }
+}
+
+#[test]
+fn read_through_pause_never_reissues_an_earlier_rename() {
+    let (mut log, fs, m) = logged();
+    let mut c = cluster_control(&fs, &m);
+    let pending = four_pending(&mut c, &fs, &m);
+    log.apply(&fs);
+    let writes: Vec<_> = pending
+        .into_iter()
+        .map(|p| receipt_for(p.clone(), c.dispatch(WorkerMaster, &p).unwrap()))
+        .collect();
+    c.dispatch(WorkerMaster, &writes[3]).unwrap();
+    log.apply(&fs);
+    c.reconcile();
+    let known = fs.file_status("/cache/4").unwrap().id;
+    c.dispatch(WorkerMaster, &writes[1]).unwrap();
+    let sent = fs.fs_dir.read().take_entries();
+    assert_eq!(
+        sent.iter()
+            .filter(|e| matches!(e, JournalEntry::Rename(_)))
+            .count(),
+        1
+    );
+    fs.worker_manager
+        .write()
+        .worker_map
+        .workers
+        .get_mut(&1)
+        .unwrap()
+        .worker_session_id = "new".into();
+    assert!(c.dispatch(WorkerMaster, &writes[2]).is_err());
+    assert!(fs.poc_access(&m).unwrap().1);
+    log.apply_ops(sent);
+    c.reconcile();
+    assert!(c.dispatch(WorkerMaster, &status(&writes[1])).is_err());
+    assert!(fs.fs_dir.read().take_entries().is_empty());
+    assert_eq!(fs.file_status("/cache/4").unwrap().id, known);
+    assert!(fs.file_status("/cache/3").is_err());
+    assert_eq!(balances(&fs), [m.block_size(), 42, m.block_size(), 42]);
 }

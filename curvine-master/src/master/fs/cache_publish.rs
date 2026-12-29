@@ -60,7 +60,7 @@ pub(crate) struct Trial {
     current: std::collections::HashMap<u32, Stage>,
     writers: std::collections::HashMap<i64, StageWriter>,
     tracker: Weak<Mutex<NewCacheFiles>>,
-    eligible: Option<i64>,
+    eligible: std::collections::HashMap<u32, i64>,
 }
 
 fn below(root: &str, path: &str) -> bool {
@@ -204,7 +204,7 @@ impl MasterFilesystem {
             1,
             ttl,
             TrialState::Running,
-            cfg.topology.is_some(),
+            cfg.topology.as_ref().map(|t| t.workers.len()),
         )?;
         Ok(mount)
     }
@@ -262,7 +262,7 @@ impl MasterFilesystem {
         ttl: Duration,
         state: TrialState,
     ) -> FsResult<()> {
-        self.install_trial(mount, generation, ttl, state, false)
+        self.install_trial(mount, generation, ttl, state, None)
     }
     fn install_trial(
         &self,
@@ -270,8 +270,9 @@ impl MasterFilesystem {
         mut generation: u64,
         ttl: Duration,
         state: TrialState,
-        multi: bool,
+        workers: Option<usize>,
     ) -> FsResult<()> {
+        let multi = workers.is_some();
         let mut d = self.fs_dir.write();
         let epoch = self.fill_epoch(&d)?;
         let root = &mount.info().cv_path;
@@ -297,7 +298,7 @@ impl MasterFilesystem {
         }
         Self::check_fill_mount(&d, &mount)?;
         let mut attempts = Attempts::new(epoch, generation, REPLAY_LIMIT, ttl).ok_or_else(stale)?;
-        attempts.set_limit(1);
+        attempts.set_limit(workers.unwrap_or(1));
         let staging = format!("{root}/{STAGING}");
         if self.mount_table.path_is_under_bind_view(root)
             || self.mount_table.bind_view_source_ancestor(root)?.is_some()
@@ -336,7 +337,7 @@ impl MasterFilesystem {
             current: Default::default(),
             writers: Default::default(),
             tracker: Arc::downgrade(&self.new_cache_files),
-            eligible: None,
+            eligible: Default::default(),
         }));
         Ok(())
     }
@@ -388,10 +389,15 @@ impl MasterFilesystem {
         let room = d.journal_writer.allocation_room(|path| {
             d.fills.as_ref().is_some_and(|t| {
                 t.current.values().any(|s| {
+                    // Rename removes the stage writer before Raft apply. Its
+                    // observer still needs the ACK unless Free fenced the generation.
                     s.path == path
-                        && t.writers
-                            .get(&s.inode)
-                            .is_some_and(|w| w.lease.strong_count() != 0)
+                        && ((s.sealed.is_some()
+                            && !t.writers.contains_key(&s.inode)
+                            && s.marker.generation == t.attempts.generation())
+                            || t.writers
+                                .get(&s.inode)
+                                .is_some_and(|w| w.lease.strong_count() != 0))
                 })
             })
         });
@@ -736,11 +742,11 @@ impl MasterFilesystem {
         if t.deletion.is_some() {
             return self.poll_stage_delete(&mut d, epoch);
         }
-        // Even an applied rename still owns the confirmation slot until
-        // the publishing task observes it or releases its capability.
-        // A delete started during a different worker's write could otherwise
-        // occupy its publication slot until a remote acknowledgement arrives.
-        if t.attempts.awaiting_publication() || (t.multi && t.attempts.live_writer()) {
+        // Legacy trials have one confirmation lane. Parallel trials protect
+        // each live inode below and reserve a separate delete slot.
+        if !t.attempts.parallel()
+            && (t.attempts.awaiting_publication() || (t.multi && t.attempts.live_writer()))
+        {
             outcome.waiting = 1;
             outcome.next = cursor;
             return Ok(outcome);
@@ -1234,7 +1240,8 @@ impl MasterFilesystem {
             return Ok(Stale);
         }
         d.check_writers(&wm)?;
-        if let Some(p) = &d.trial()?.deletion {
+        let t = d.trial()?;
+        if let Some(p) = t.deletion.as_ref().filter(|_| !t.attempts.parallel()) {
             if !p.dispatched {
                 return Ok(Unknown);
             }
@@ -1406,7 +1413,15 @@ impl MasterFilesystem {
 
 impl Trial {
     fn revoke(&mut self) {
-        if let (Some(id), Some(tracker)) = (self.eligible.take(), self.tracker.upgrade()) {
+        if let Some(tracker) = self.tracker.upgrade() {
+            let mut tracker = tracker.lock();
+            for (_, id) in self.eligible.drain() {
+                tracker.files.remove(&id);
+            }
+        }
+    }
+    fn revoke_worker(&mut self, worker: u32) {
+        if let (Some(id), Some(tracker)) = (self.eligible.remove(&worker), self.tracker.upgrade()) {
             tracker.lock().files.remove(&id);
         }
     }
@@ -1423,11 +1438,10 @@ impl Drop for Trial {
 impl MasterFilesystem {
     fn revoke_fill_credit(&self, a: &Attempt) {
         if let Some(t) = self.fs_dir.write().fills.as_mut() {
-            if t.current
-                .get(&a.worker)
-                .is_some_and(|s| s.marker.attempt == a.id)
-            {
-                t.revoke();
+            if t.current.get(&a.worker).is_some_and(|s| {
+                s.marker.attempt == a.id && t.eligible.get(&a.worker) == Some(&s.inode)
+            }) {
+                t.revoke_worker(a.worker);
             }
         }
     }
@@ -1448,9 +1462,9 @@ impl MasterFilesystem {
             return Ok(None);
         }
         let block = f.blocks[0].id;
-        // Limit the experiment to one outstanding optimization. Revocation
+        // Keep one optional completion per worker. Revocation
         // drops the lease only. It never changes the worker's reservation.
-        d.trial()?.revoke();
+        d.trial()?.revoke_worker(a.worker);
         let events = {
             let mut tracker = self.cache_creation_tracker();
             if tracker.files.contains_key(&f.id) {
@@ -1465,7 +1479,7 @@ impl MasterFilesystem {
         if let Ok(metrics) = Master::get_metrics() {
             metrics.read_cache_reservation.record(events)
         }
-        d.trial()?.eligible = Some(f.id);
+        d.trial()?.eligible.insert(a.worker, f.id);
         let mut completion = self.cache_completion(f);
         if let Some(c) = completion.as_mut() {
             c.fill = Some((a.worker, a.session.clone(), block))

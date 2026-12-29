@@ -628,10 +628,13 @@ impl PendingFill {
 #[cfg(feature = "read-through-poc")]
 impl JournalWriter {
     // FsDir serializes reservations. An abandoned allocation can retire only
-    // after apply; an applied rename still belongs to its original observer.
+    // after apply. Retain applied renames until consumed or fenced by a
+    // namespace change. Delete has its own acknowledgement lifecycle.
     pub(crate) fn allocation_room(&self, live: impl Fn(&str) -> bool) -> bool {
         let mut slots = self.fill.lock();
-        slots.retain(|path, p| p.allocation.is_none() || !p.applied || live(path));
+        slots.retain(|path, p| {
+            (p.allocation.is_none() && p.dst.is_none()) || !p.applied || live(path)
+        });
         PendingFill::room(slots.values(), false)
     }
 

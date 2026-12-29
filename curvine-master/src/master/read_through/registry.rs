@@ -55,6 +55,7 @@ impl Registry {
         fs: &MasterFilesystem,
         m: &EligibleMount,
         now: Instant,
+        busy: impl Fn(u32) -> bool,
     ) -> Option<(u32, String)> {
         let wm = fs.worker_manager.read();
         let policy = m.info().storage_type.unwrap_or(StorageType::Disk);
@@ -66,7 +67,7 @@ impl Registry {
                         .fill_candidate(id, s, policy, m.block_size())
                         .is_some_and(|w| self.matches(&w.address))
             })
-            .min_by_key(|(id, _)| (**id <= self.cursor, **id))
+            .min_by_key(|(id, _)| (busy(**id), **id <= self.cursor, **id))
             .map(|(&id, (session, _))| (id, session.clone()))
     }
 }
