@@ -42,6 +42,8 @@ pub struct JournalWriter {
     #[cfg(all(test, feature = "read-through-poc"))]
     pub(crate) cut: parking_lot::Mutex<Option<bool>>,
     #[cfg(feature = "read-through-poc")]
+    wide_fill: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "read-through-poc")]
     fill: parking_lot::Mutex<std::collections::HashMap<String, PendingFill>>,
     enable: bool,
     node_id: u64,
@@ -77,6 +79,8 @@ impl JournalWriter {
             #[cfg(all(test, feature = "read-through-poc"))]
             cut: parking_lot::Mutex::new(None),
             enable: conf.enable,
+            #[cfg(feature = "read-through-poc")]
+            wide_fill: Default::default(),
             #[cfg(feature = "read-through-poc")]
             fill: Default::default(),
             node_id,
@@ -316,7 +320,11 @@ impl JournalWriter {
                 let mut slots = self.fill.lock();
                 if !matches!(block.locs.as_deref(),Some([l]) if l.worker_id==worker)
                     || slots.contains_key(&entry.path)
-                    || !PendingFill::room(slots.values(), false)
+                    || !PendingFill::room(
+                        slots.values(),
+                        false,
+                        self.wide_fill.load(std::sync::atomic::Ordering::Relaxed),
+                    )
                 {
                     return err_box!("unresolved stage operation");
                 }
@@ -617,16 +625,27 @@ struct PendingFill {
 
 #[cfg(feature = "read-through-poc")]
 impl PendingFill {
-    fn room<'a>(slots: impl Iterator<Item = &'a Self>, delete: bool) -> bool {
+    fn room<'a>(slots: impl Iterator<Item = &'a Self>, delete: bool, wide: bool) -> bool {
         slots
             .filter(|p| (p.allocation.is_none() && p.dst.is_none()) == delete)
             .count()
-            < if delete { 1 } else { 4 }
+            < if delete {
+                1
+            } else if wide {
+                128
+            } else {
+                4
+            }
     }
 }
 
 #[cfg(feature = "read-through-poc")]
 impl JournalWriter {
+    pub(crate) fn enable_parallel_fills(&self) {
+        self.wide_fill
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     // FsDir serializes reservations. An abandoned allocation can retire only
     // after apply. Retain applied renames until consumed or fenced by a
     // namespace change. Delete has its own acknowledgement lifecycle.
@@ -635,7 +654,11 @@ impl JournalWriter {
         slots.retain(|path, p| {
             (p.allocation.is_none() && p.dst.is_none()) || !p.applied || live(path)
         });
-        PendingFill::room(slots.values(), false)
+        PendingFill::room(
+            slots.values(),
+            false,
+            self.wide_fill.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     pub(crate) fn expect_fill(&self, src: &str, dst: Option<&str>, term: u64) -> bool {
@@ -649,7 +672,11 @@ impl JournalWriter {
             }
         }
         if (dst.is_none() || !slots.contains_key(src))
-            && !PendingFill::room(slots.values(), dst.is_none())
+            && !PendingFill::room(
+                slots.values(),
+                dst.is_none(),
+                self.wide_fill.load(std::sync::atomic::Ordering::Relaxed),
+            )
         {
             return false;
         }

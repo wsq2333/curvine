@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Leader-local coordinator for the single-writer read-through experiment.
+//! Leader-local coordinator for the read-through writers.
 //! The connection decides the role. No worker or client can construct an Attempt.
 use super::{
     attempt::{Attempt, Epoch},
@@ -80,6 +80,8 @@ pub(crate) struct Control {
     #[cfg(test)]
     pub(crate) drop_reply: Option<ReplyCut>,
     #[cfg(test)]
+    pub(crate) test_limits: Option<Arc<curvine_config::read_through_tuning::Limits>>,
+    #[cfg(test)]
     pub(crate) admission_clock: Option<Box<dyn Fn(Instant) -> Instant + Send>>,
     fs: MasterFilesystem,
     mount: EligibleMount,
@@ -92,7 +94,7 @@ pub(crate) struct Control {
     fill_rate: super::admission::Bucket,
     done_expiry: std::collections::BTreeSet<(Instant, String)>,
     grants: Grants,
-    active: HashMap<u32, Prepared>,
+    active: HashMap<String, Prepared>,
     done: HashMap<String, Done>,
 }
 impl Control {
@@ -104,6 +106,8 @@ impl Control {
             session: String::new(),
             #[cfg(test)]
             drop_reply: None,
+            #[cfg(test)]
+            test_limits: None,
             #[cfg(test)]
             admission_clock: None,
             registry: None,
@@ -202,10 +206,20 @@ impl Control {
         })
     }
 
+    fn worker_full(&self, worker: u32, limit: usize) -> bool {
+        self.active
+            .values()
+            .filter(|a| a.attempt.worker() == worker)
+            .count()
+            >= limit
+    }
+
     pub(crate) fn acquire(&mut self, r: &Request) -> Result<Reply> {
         let now = Instant::now();
         self.grants.expire(now);
         let limits = self.tuning.get();
+        #[cfg(test)]
+        let limits = self.test_limits.clone().unwrap_or(limits);
         self.grants.capacity = limits.grants;
         self.grants.use_ttl = std::time::Duration::from_secs(limits.grant_ttl_s as u64);
         if limits.revision != 0 {
@@ -242,7 +256,7 @@ impl Control {
             (Some(_), Some(_)) => return Err(Why::RtStale),
             (Some(reg), None) => reg
                 .choose(&self.fs, &self.mount, now, |worker| {
-                    self.active.contains_key(&worker)
+                    self.worker_full(worker, limits.worker_writers)
                 })
                 .ok_or(Why::RtBusy)?,
             (None, _) => (self.worker, self.session.clone()),
@@ -287,7 +301,12 @@ impl Control {
 
     #[cfg(test)]
     pub(crate) fn writer(&self, worker: u32) -> &Attempt {
-        &self.active[&worker].attempt
+        &self
+            .active
+            .values()
+            .find(|p| p.attempt.worker() == worker)
+            .unwrap()
+            .attempt
     }
 
     #[cfg(test)]
@@ -308,6 +327,8 @@ impl Control {
         let _time = rt::timer("prepare");
         self.expire_done(now);
         let limits = self.tuning.get();
+        #[cfg(test)]
+        let limits = self.test_limits.clone().unwrap_or(limits);
         let e = self.grants.entries.get(&q.ticket).ok_or(Why::RtStale)?;
         if !e.claimed
             || e.finished
@@ -322,16 +343,20 @@ impl Control {
         if now >= until {
             return Err(Why::RtStale);
         }
-        if let Some(a) = self.active.get(&q.worker) {
-            if a.ticket != q.ticket {
+        if let Some(a) = self.active.get(&q.ticket) {
+            if a.attempt.worker() != q.worker || a.attempt.session != q.session {
                 rt::event("writer_busy");
                 return Err(Why::RtBusy);
             }
             if self.fs.fill_phase(&a.attempt).is_err() {
-                self.revoke_unissued(q.worker);
+                self.revoke_unissued(&q.ticket);
                 return Err(Why::RtStale);
             }
         } else {
+            if self.worker_full(q.worker, limits.worker_writers) {
+                rt::event("worker_writers_full");
+                return Err(Why::RtBusy);
+            }
             if self.active.len() >= limits.global_writers {
                 rt::event("writers_full");
                 return Err(Why::RtBusy);
@@ -367,7 +392,7 @@ impl Control {
             rt::event("allocated");
             rt::gauge("writers_active", self.active.len() + 1);
             self.active.insert(
-                q.worker,
+                q.ticket.clone(),
                 Prepared {
                     attempt: a,
                     ticket: q.ticket.clone(),
@@ -379,7 +404,7 @@ impl Control {
                 },
             );
         }
-        let a = self.active.get_mut(&q.worker).ok_or(Why::RtStale)?;
+        let a = self.active.get_mut(&q.ticket).ok_or(Why::RtStale)?;
         let mut reply = ok();
         let ready = self.fs.allocation_ready(&a.attempt, a.block.id);
         let now = Instant::now();
@@ -389,7 +414,7 @@ impl Control {
             .as_ref()
             .map_or(now, |clock| clock(a.until));
         if ready.is_err() || (self.registry.is_some() && now >= a.until) {
-            self.revoke_unissued(q.worker);
+            self.revoke_unissued(&q.ticket);
             return Err(Why::RtStale);
         }
         if matches!(ready, Ok(false)) {
@@ -416,7 +441,7 @@ impl Control {
         }
         // Sending a reply can fail after delivery. Never reset this bit.
         if self.registry.is_some() && self.fs.authorize_writer(&a.attempt, a.until).is_err() {
-            self.revoke_unissued(q.worker);
+            self.revoke_unissued(&q.ticket);
             return Err(Why::RtStale);
         }
         a.write_granted = true;
@@ -450,7 +475,7 @@ impl Control {
             }
             return Ok(publication(done.result));
         }
-        if let Some(a) = self.active.get(&q.worker).filter(|a| a.ticket == q.ticket) {
+        if let Some(a) = self.active.get(&q.ticket).filter(|a| a.ticket == q.ticket) {
             // The read grant may already have expired. The attempt still
             // pins the writer until its original owner certifies no write.
             if a.attempt.worker() != q.worker
@@ -460,7 +485,7 @@ impl Control {
             {
                 return Err(Why::RtStale);
             }
-            self.retire(q.worker, Pub::RtStaleResult);
+            self.retire(&q.ticket, Pub::RtStaleResult);
         } else if !self.grants.entries.get(&q.ticket).is_some_and(|e| {
             e.claimed && e.grant.worker == q.worker && e.grant.session == q.session
         }) {
@@ -491,7 +516,7 @@ impl Control {
         }
         let a = self
             .active
-            .get_mut(&q.worker)
+            .get_mut(&q.ticket)
             .filter(|a| {
                 a.ticket == q.ticket
                     && a.attempt.id() == q.attempt
@@ -585,14 +610,14 @@ impl Control {
                 _ => return Ok(publication(Pub::RtUnknown)),
             }
         };
-        self.retire(q.worker, result);
+        self.retire(&q.ticket, result);
         Ok(publication(result))
     }
 
     // Only called under the listener lock, after validating the original
     // ticket or from the sweep of this exact active attempt.
-    fn revoke_unissued(&mut self, worker: u32) {
-        let Some(a) = self.active.get(&worker) else {
+    fn revoke_unissued(&mut self, ticket: &str) {
+        let Some(a) = self.active.get(ticket) else {
             return;
         };
         if self.registry.is_some()
@@ -601,7 +626,7 @@ impl Control {
             && self.fs.abort_unissued(&a.attempt).unwrap_or(false)
         {
             self.grants.finish(&a.ticket);
-            self.retire(worker, Pub::RtStaleResult);
+            self.retire(ticket, Pub::RtStaleResult);
         }
     }
 
@@ -626,13 +651,13 @@ impl Control {
         if self.registry.is_none() {
             return;
         }
-        for worker in self.active.keys().copied().collect::<Vec<_>>() {
-            let a = &self.active[&worker];
+        for ticket in &self.active.keys().cloned().collect::<Vec<_>>() {
+            let a = &self.active[ticket];
             if !a.write_granted && Instant::now() >= a.until {
-                self.revoke_unissued(worker);
+                self.revoke_unissued(ticket);
             } else if a.receipt.is_some() {
                 match self.fs.confirm_publication(&a.attempt) {
-                    Ok(Publication::Published) => self.retire(worker, Pub::RtPublished),
+                    Ok(Publication::Published) => self.retire(ticket, Pub::RtPublished),
                     Ok(Publication::Unknown) => {}
                     _ => log::warn!("read-through publication proof unavailable; retaining writer"),
                 }
@@ -642,10 +667,10 @@ impl Control {
     }
 
     // Only called after matching the ticket under the control lock.
-    fn retire(&mut self, worker: u32, result: Pub) {
+    fn retire(&mut self, ticket: &str, result: Pub) {
         let a = self
             .active
-            .remove(&worker)
+            .remove(ticket)
             .expect("validated active attempt");
         #[cfg(feature = "fault-injection")]
         log::info!(
@@ -940,7 +965,7 @@ async fn handle(
                 #[cfg(feature = "fault-injection")]
                 let active = control
                     .active
-                    .get(&q.worker)
+                    .get(&q.ticket)
                     .filter(|a| a.ticket == q.ticket)
                     .map(|a| a.block.id);
                 let result = control.dispatch(role, &q);
@@ -968,7 +993,7 @@ async fn handle(
                 #[cfg(feature = "fault-injection")]
                 let reply = {
                     let published = active.filter(|_| {
-                        !control.active.contains_key(&q.worker)
+                        !control.active.contains_key(&q.ticket)
                             && matches!(RtOp::from_i32(q.op), Some(RtOp::RtCommit | RtOp::RtStatus))
                             && reply.publication == Some(Pub::RtPublished as i32)
                     });

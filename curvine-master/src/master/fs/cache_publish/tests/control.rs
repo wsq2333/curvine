@@ -390,7 +390,12 @@ fn read_through_prepare_waits_for_exact_add_block() {
 fn cluster_control(fs: &MasterFilesystem, m: &EligibleMount) -> Control {
     use curvine_config::read_through::{Topology, WorkerEndpoint};
     multi_workers(fs);
-    fs.fs_dir.write().trial().unwrap().attempts.set_limit(4);
+    fs.fs_dir
+        .write()
+        .trial()
+        .unwrap()
+        .attempts
+        .set_limit(4, false);
     let topology = Topology {
         cluster: "test".into(),
         masters: vec![],
@@ -481,7 +486,7 @@ fn read_through_reentry_requires_clean_applied_epoch() {
                 1,
                 Duration::from_secs(30),
                 TrialState::Running,
-                Some(4),
+                Some((4, false)),
             )
         };
         assert!(start().is_err());
@@ -556,7 +561,13 @@ fn read_through_restore_fences_old_allocation() {
     assert!(fs.allocation_ready(&a, b.block).is_err());
     assert!(fs.seal_stage(&a, b).is_err());
     assert!(fs
-        .install_trial(m, 1, Duration::from_secs(30), TrialState::Running, Some(4))
+        .install_trial(
+            m,
+            1,
+            Duration::from_secs(30),
+            TrialState::Running,
+            Some((4, false))
+        )
         .is_err());
     assert!(!fs.exists("/cache/object").unwrap());
 }
@@ -871,7 +882,12 @@ fn read_through_confirmation_slots_do_not_evict_or_cross_ack() {
 fn read_through_attempts_keep_mount_fences_with_independent_workers() {
     let (mut log, fs, m) = logged();
     multi_workers(&fs);
-    fs.fs_dir.write().trial().unwrap().attempts.set_limit(4);
+    fs.fs_dir
+        .write()
+        .trial()
+        .unwrap()
+        .attempts
+        .set_limit(4, false);
     let a = claim(&fs, &m, 1);
     let ra = allocate(&fs, &a);
     let (mut v, mut q) = read_request(&fs, &m, 2, 42, 2, "s");
@@ -1194,4 +1210,85 @@ fn read_through_pause_never_reissues_an_earlier_rename() {
     assert_eq!(fs.file_status("/cache/4").unwrap().id, known);
     assert!(fs.file_status("/cache/3").is_err());
     assert_eq!(balances(&fs), [m.block_size(), 42, m.block_size(), 42]);
+}
+
+#[test]
+fn read_through_same_worker_shrink_and_out_of_order_publication() {
+    use curvine_config::read_through_tuning::Limits;
+    use curvine_proto::RtPublication::*;
+    let (mut log, fs, m) = logged();
+    let mut c = cluster_control(&fs, &m);
+    let wide = Limits {
+        revision: 1,
+        global_writers: 8,
+        worker_writers: 2,
+        ..Default::default()
+    };
+    c.test_limits = Some(wide.clone().into());
+    let mut pending = Vec::new();
+    for id in 1..=8 {
+        let q = prepared_request(&mut c, &fs, &m, id);
+        assert_eq!(q.worker, (id as u32 - 1) % 4 + 1);
+        assert_eq!(
+            c.dispatch(WorkerMaster, &q).unwrap().prepare_pending,
+            Some(true)
+        );
+        pending.push(q);
+    }
+    assert_eq!(balances(&fs), [m.block_size() * 2; 4]);
+    let ninth = prepared_request(&mut c, &fs, &m, 9);
+    assert_eq!(c.dispatch(WorkerMaster, &ninth), Err(Why::RtBusy));
+    c.test_limits = Some(
+        Limits {
+            revision: 2,
+            global_writers: 1,
+            worker_writers: 1,
+            ..Default::default()
+        }
+        .into(),
+    );
+    log.apply(&fs);
+    let writes: Vec<_> = pending
+        .into_iter()
+        .map(|p| {
+            let r = c.dispatch(WorkerMaster, &p).unwrap();
+            receipt_for(p, r)
+        })
+        .collect();
+    let mut crossed = writes[4].clone();
+    crossed.receipt = writes[0].receipt.clone();
+    assert!(c.dispatch(WorkerMaster, &crossed).is_err());
+    let abort = RtControl {
+        op: RtAbort as i32,
+        ..status(&writes[0])
+    };
+    c.dispatch(WorkerMaster, &abort).unwrap();
+    assert_eq!(c.dispatch(WorkerMaster, &ninth), Err(Why::RtBusy));
+    assert!(fs.fs_dir.write().trial().unwrap().attempts.parallel());
+    for i in (1..8).rev() {
+        assert_eq!(
+            c.dispatch(WorkerMaster, &writes[i]).unwrap().publication,
+            Some(RtUnknown as i32)
+        );
+    }
+    log.apply(&fs);
+    c.reconcile();
+    assert!(fs.file_status("/cache/1").is_err());
+    for i in 2..=8 {
+        assert!(fs.file_status(format!("/cache/{i}")).unwrap().is_complete);
+    }
+    assert_eq!(balances(&fs), [m.block_size() + 42, 84, 84, 84]);
+    assert_eq!(
+        c.dispatch(WorkerMaster, &ninth).unwrap().prepare_pending,
+        Some(true)
+    );
+    c.dispatch(WorkerMaster, &abort).unwrap();
+    log.apply(&fs);
+    assert!(c.dispatch(WorkerMaster, &ninth).unwrap().block.is_some());
+    assert_eq!(
+        c.dispatch(WorkerMaster, &status(&writes[4]))
+            .unwrap()
+            .publication,
+        Some(RtPublished as i32)
+    );
 }

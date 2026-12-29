@@ -57,7 +57,7 @@ impl MasterFilesystem {
         {
             return Err(stale());
         }
-        let stage = t.current.get(&worker);
+        let stage = t.current.get(&(worker, 0));
         Ok(Retired {
             mount: t.mount.clone(),
             writer,

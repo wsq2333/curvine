@@ -41,6 +41,7 @@ pub enum Phase {
 
 /// Capability owned by the write task. Never serialize the ticket or log it.
 pub struct Attempt {
+    pub(crate) slot: (u32, usize),
     pub(crate) id: String,
     pub(crate) object: ReadObject,
     pub(crate) parent: i64,
@@ -82,7 +83,11 @@ pub struct Attempts {
     pub(crate) epoch: Epoch,
     generation: u64,
     book: Grants,
-    owners: std::collections::HashMap<u32, Owner>,
+    // A slot is only a bounded storage index. The ticket, attempt ID,
+    // epoch, session and capability are still the authority.
+    owners: std::collections::HashMap<(u32, usize), Owner>,
+    per_worker: usize,
+    parallel_mode: bool,
     replay_limit: usize,
     replay: LruCache<(String, u64), Instant>,
 }
@@ -98,14 +103,18 @@ impl Attempts {
             // preserve FIFO expiry without evicting a live key.
             replay: LruCache::unbounded(),
             owners: Default::default(),
+            per_worker: 1,
+            parallel_mode: false,
         })
     }
-    pub(crate) fn set_limit(&mut self, workers: usize) {
+    pub(crate) fn set_limit(&mut self, workers: usize, tunable: bool) {
         self.book.capacity = workers.clamp(1, 4);
+        // Fix recovery policy at activation, even for a single tunable Worker.
+        self.parallel_mode = workers > 1 || tunable;
     }
 
     pub(crate) fn parallel(&self) -> bool {
-        self.book.capacity > 1
+        self.parallel_mode
     }
 
     pub fn generation(&self) -> u64 {
@@ -134,8 +143,10 @@ impl Attempts {
         Ok(())
     }
 
-    pub(crate) fn set_replay_limit(&mut self, limit: usize) {
-        self.replay_limit = limit;
+    pub(crate) fn tune(&mut self, limits: &curvine_config::read_through_tuning::Limits) {
+        self.book.capacity = limits.global_writers;
+        self.per_worker = limits.worker_writers;
+        self.replay_limit = limits.fill_replays;
     }
     fn reap(&mut self, now: Instant) {
         for _ in 0..256 {
@@ -156,7 +167,7 @@ impl Attempts {
 
     fn busy(&self, v: &ReadView<'_>) -> bool {
         self.owners.len() >= self.book.capacity
-            || self.owners.contains_key(&v.worker)
+            || self.owners.keys().filter(|(w, _)| *w == v.worker).count() >= self.per_worker
             || self.owners.values().any(|o| o.path == v.target)
     }
 
@@ -213,10 +224,14 @@ impl Attempts {
         if self.busy(v) {
             return Err(Outcome::RtBusy);
         }
+        let slot = (0..self.per_worker)
+            .map(|i| (v.worker, i))
+            .find(|key| !self.owners.contains_key(key))
+            .ok_or(Outcome::RtBusy)?;
         let object = v.claim(&mut self.book, now, ticket)?;
         let lease = Arc::new(());
         self.owners.insert(
-            v.worker,
+            slot,
             Owner {
                 path: v.target.to_owned(),
                 ticket: ticket.into(),
@@ -225,6 +240,7 @@ impl Attempts {
             },
         );
         Ok(Attempt {
+            slot,
             id: Utils::uuid(),
             object,
             parent,
@@ -238,8 +254,9 @@ impl Attempts {
     }
 
     fn owns(&self, a: &Attempt) -> bool {
-        self.owners.get(&a.worker).is_some_and(|o| {
-            o.path == a.object.target()
+        self.owners.get(&a.slot).is_some_and(|o| {
+            a.slot.0 == a.worker
+                && o.path == a.object.target()
                 && o.lease.ptr_eq(&Arc::downgrade(&a.lease))
                 && o.ticket == a.ticket
         })
@@ -269,7 +286,7 @@ impl Attempts {
             // The first rename is already fenced. Expiry cannot undo that
             // intent or prevent checking its exact journal acknowledgement.
             if let Some(phase @ (Phase::Publishing | Phase::Confirmed)) =
-                self.owners.get(&a.worker).map(|o| o.phase)
+                self.owners.get(&a.slot).map(|o| o.phase)
             {
                 return Ok(phase);
             }
@@ -288,7 +305,7 @@ impl Attempts {
         {
             return Err(Outcome::RtStale);
         }
-        Ok(self.owners.get(&a.worker).unwrap().phase)
+        Ok(self.owners.get(&a.slot).unwrap().phase)
     }
 
     pub fn advance(
@@ -309,7 +326,7 @@ impl Attempts {
         ) {
             return Err(Outcome::RtStale);
         }
-        self.owners.get_mut(&a.worker).unwrap().phase = next;
+        self.owners.get_mut(&a.slot).unwrap().phase = next;
         if matches!(next, Confirmed | Unknown) {
             self.book.finish(&a.ticket)
         }
@@ -320,7 +337,7 @@ impl Attempts {
         if !self.owns(a) {
             return false;
         }
-        let o = self.owners.get_mut(&a.worker).unwrap();
+        let o = self.owners.get_mut(&a.slot).unwrap();
         if !matches!(o.phase, Phase::Claimed | Phase::Writing | Phase::Sealed) {
             return false;
         }
