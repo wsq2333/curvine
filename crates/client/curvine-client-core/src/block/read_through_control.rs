@@ -44,11 +44,16 @@ pub struct Peer {
     role: Pair,
     key: Key,
     worker: u32,
+    multi: bool,
+    term: Option<u64>,
 }
 impl Peer {
     pub fn new(cfg: &PocConfig, role: Pair) -> io::Result<Self> {
         cfg.check()
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if cfg.topology.is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let addr = if role == Pair::ClientWorker {
             cfg.worker_addr
         } else {
@@ -59,6 +64,8 @@ impl Peer {
             role,
             key: Key::load(&cfg.key_dir, role)?,
             worker: cfg.worker_id,
+            multi: false,
+            term: None,
         })
     }
     pub(super) fn is_data_peer(&self) -> bool {
@@ -81,7 +88,12 @@ impl Peer {
     pub fn request(&self, op: RtOp, session: &str, ticket: &str) -> RtControl {
         RtControl {
             op: op as i32,
-            protocol: READ_THROUGH_PROTOCOL,
+            protocol: if self.multi {
+                curvine_proto::READ_THROUGH_CLUSTER_PROTOCOL
+            } else {
+                READ_THROUGH_PROTOCOL
+            },
+            leader_term: self.term,
             worker: self.worker,
             session: session.into(),
             ticket: ticket.into(),
@@ -123,5 +135,89 @@ impl Peer {
         })
         .await
         .map_err(|_| ReadFailure::Unavailable)?
+    }
+}
+
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+/// Only discovery requests can move between endpoints. Returned peers stay
+/// pinned to the responding endpoint and term for the lifetime of the ticket.
+#[derive(Clone)]
+pub struct MasterPeers {
+    peers: Vec<Peer>,
+    hint: Arc<AtomicUsize>,
+}
+impl MasterPeers {
+    pub fn new(cfg: &PocConfig, role: Pair, worker: u32) -> io::Result<Self> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+        cfg.check().map_err(|_| invalid())?;
+        if role == Pair::ClientWorker {
+            return Err(invalid());
+        }
+        let peers = if let Some(t) = &cfg.topology {
+            if role == Pair::WorkerMaster && !t.workers.iter().any(|w| w.id == worker) {
+                return Err(invalid());
+            }
+            let key = Key::scoped(&cfg.key_dir, role, &t.cluster, worker)?;
+            t.masters
+                .iter()
+                .map(|e| Peer {
+                    addr: e.addr,
+                    role,
+                    key: key.clone(),
+                    worker,
+                    multi: true,
+                    term: None,
+                })
+                .collect()
+        } else {
+            vec![Peer::new(cfg, role)?]
+        };
+        Ok(Self {
+            peers,
+            hint: Arc::default(),
+        })
+    }
+    pub async fn discover(&self, session: &str) -> Result<(Peer, RtResponse), ReadFailure> {
+        let first = self.hint.load(Ordering::Relaxed);
+        let mut last = ReadFailure::Unavailable;
+        for offset in 0..self.peers.len() {
+            let index = (first + offset) % self.peers.len();
+            let mut p = self.peers[index].clone();
+            let op = if p.role == Pair::WorkerMaster {
+                RtOp::RtRegister
+            } else {
+                RtOp::RtSnapshot
+            };
+            let call = p.call(p.request(op, session, ""));
+            let result = if p.multi {
+                tokio::time::timeout(IDLE / 3, call)
+                    .await
+                    .unwrap_or(Err(ReadFailure::Unavailable))
+            } else {
+                call.await
+            };
+            match result {
+                Ok(r) => {
+                    if p.multi {
+                        p.term = Some(
+                            r.scope
+                                .as_ref()
+                                .filter(|s| s.term != 0)
+                                .ok_or(ReadFailure::Invalid)?
+                                .term,
+                        );
+                    }
+                    self.hint.store(index, Ordering::Relaxed);
+                    return Ok((p, r));
+                }
+                Err(e @ (ReadFailure::Unavailable | ReadFailure::Busy)) => last = e,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
     }
 }

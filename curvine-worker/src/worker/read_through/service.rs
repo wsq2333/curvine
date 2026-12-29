@@ -22,7 +22,7 @@ use super::{
 use crate::block::BlockStore;
 use curvine_client_core::block::{
     read_through::ReadFailure,
-    read_through_control::{binding, Peer, IDLE, LIFE},
+    read_through_control::{binding, MasterPeers, Peer, IDLE, LIFE},
 };
 use curvine_config::read_through::{EligibleMount, PocConfig, ReadObject};
 use curvine_proto::{ReadThroughOutcome as Why, RtOp, READ_THROUGH_MAX_FRAME};
@@ -54,6 +54,7 @@ fn refuse(e: ReadFailure) -> Why {
 // binding of a connection already in its handshake or serving a read.
 #[derive(Clone)]
 struct Registration {
+    peer: Peer,
     source: ReadThroughSource,
     generation: u64,
     term: u64,
@@ -63,7 +64,7 @@ struct Service {
     mount: EligibleMount,
     store: BlockStore,
     session: String,
-    peer: Peer,
+    peers: MasterPeers,
     key: Key,
     reads: EndpointBudget,
     fills: Arc<FillBudget>,
@@ -72,9 +73,8 @@ struct Service {
 impl Service {
     async fn register(&self, previous: Option<&Registration>) -> io::Result<Option<Registration>> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-        let req = self.peer.request(RtOp::RtRegister, &self.session, "");
-        let scope = match self.peer.call(req).await {
-            Ok(reply) => reply.scope.ok_or_else(invalid)?,
+        let (peer, scope) = match self.peers.discover(&self.session).await {
+            Ok((peer, reply)) => (peer, reply.scope.ok_or_else(invalid)?),
             Err(ReadFailure::Busy | ReadFailure::Unavailable | ReadFailure::Stale) => {
                 return Ok(None)
             }
@@ -93,6 +93,7 @@ impl Service {
                 .map_err(|_| invalid())?,
         };
         Ok(Some(Registration {
+            peer,
             term: scope.term,
             generation: scope.generation,
             source,
@@ -100,7 +101,8 @@ impl Service {
     }
 
     async fn handle(&self, sock: TcpStream, view: Registration) -> Option<()> {
-        let ctx = binding(self.peer.worker(), view.term, &self.session);
+        let peer = &view.peer;
+        let ctx = binding(peer.worker(), view.term, &self.session);
         let (sock, _) = timeout(
             IDLE,
             Key::accept(sock, std::slice::from_ref(&self.key), &ctx),
@@ -116,15 +118,14 @@ impl Service {
             let job = &mut job;
             let finish = &mut finish;
             async move {
-                let msg = self.peer.request(RtOp::RtClaim, &self.session, &ticket);
-                let req = self
-                    .peer
+                let msg = peer.request(RtOp::RtClaim, &self.session, &ticket);
+                let req = peer
                     .call(msg)
                     .await
                     .map_err(refuse)?
                     .request
                     .ok_or(Why::RtInvalid)?;
-                *finish = Some(self.peer.request(RtOp::RtFinish, &self.session, &ticket));
+                *finish = Some(peer.request(RtOp::RtFinish, &self.session, &ticket));
                 if req.miss.term != view.term
                     || req.miss.mount_id != self.mount.info().mount_id
                     || req.miss.fingerprint != self.mount.fingerprint()
@@ -150,13 +151,13 @@ impl Service {
                 };
                 let mut auth = Authorized::open(&source, object, ()).await?;
                 if let Some((opened, mtime, fill)) = auth.try_fill(&self.fills) {
-                    let mut prepare = self.peer.request(RtOp::RtPrepare, &self.session, &ticket);
+                    let mut prepare = peer.request(RtOp::RtPrepare, &self.session, &ticket);
                     if opened.etag() != req.version || opened.length() != req.length {
                         return Err(Why::RtSourceChanged);
                     }
                     prepare.verified = Some(req);
                     *job = Some(tokio::spawn(coordinator::write(
-                        self.peer.clone(),
+                        peer.clone(),
                         self.store.clone(),
                         prepare,
                         mtime,
@@ -176,7 +177,7 @@ impl Service {
             }
         }
         if let Some(msg) = finish {
-            let _ = self.peer.call(msg).await;
+            let _ = peer.call(msg).await;
         }
         Some(())
     }
@@ -190,23 +191,35 @@ pub async fn listen(
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    let id = store.worker_id().map_err(|_| invalid())?;
     if session.is_empty()
-        || store.worker_id().ok() != Some(cfg.worker_id)
+        || (cfg.topology.is_none() && id != cfg.worker_id)
         || mount.info().mount_id != cfg.mount_id
         || mount.info().cv_path != cfg.root
     {
         return Err(invalid());
     }
-    let peer = Peer::new(cfg, Pair::WorkerMaster)?;
-    let key = Key::load(&cfg.key_dir, Pair::ClientWorker)?;
-    let listener = TcpListener::bind(cfg.worker_addr).await?;
+    let peers = MasterPeers::new(cfg, Pair::WorkerMaster, id)?;
+    let (addr, key) = if let Some(t) = &cfg.topology {
+        let w = t.workers.iter().find(|w| w.id == id).ok_or_else(invalid)?;
+        (
+            w.addr,
+            Key::scoped(&cfg.key_dir, Pair::ClientWorker, &t.cluster, id)?,
+        )
+    } else {
+        (
+            cfg.worker_addr,
+            Key::load(&cfg.key_dir, Pair::ClientWorker)?,
+        )
+    };
+    let listener = TcpListener::bind(addr).await?;
     let bytes = 8 * READ_THROUGH_MAX_FRAME as usize;
     let budget = Arc::new(ReadBudget::new(8, bytes).ok_or_else(invalid)?);
     let svc = Arc::new(Service {
         mount,
         store,
         session,
-        peer,
+        peers,
         key,
         reads: EndpointBudget::new(budget, 8, bytes).ok_or_else(invalid)?,
         fills: Arc::default(),

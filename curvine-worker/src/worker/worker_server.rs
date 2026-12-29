@@ -373,6 +373,40 @@ impl Worker {
         #[cfg(feature = "read-through-poc")]
         if let Some((cfg, store, limits, stop)) = poc {
             let client = &self.block_actor.client;
+            if let Some(t) = &cfg.topology {
+                let local = &client.worker_addr;
+                if !t.workers.iter().any(|w| {
+                    w.id == local.worker_id
+                        && w.rpc.ip().to_string() == local.ip_addr
+                        && u32::from(w.rpc.port()) == local.rpc_port
+                }) {
+                    log::warn!("read-through disabled: worker identity mismatch");
+                    return Ok(rpc_status);
+                }
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let mut stop = stop;
+                    let Ok(root) = curvine_fs_api::Path::new(&cfg.root) else {
+                        return;
+                    };
+                    loop {
+                        tokio::select! {
+                            _=&mut stop=>return,
+                            info=client.fs_client.get_mount_info(&root)=>{
+                                if let Ok(Some(info))=info{
+                                    let Ok(mount)=cfg.resolve(&info,&limits) else{log::warn!("read-through mount rejected");return};
+                                    if super::read_through::service::listen(&cfg,mount,store,client.worker_session_id,stop).await.is_err(){
+                                        log::warn!("read-through worker endpoint unavailable");
+                                    }
+                                    return
+                                }
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                });
+                return Ok(rpc_status);
+            }
             let init = async {
                 let root = curvine_fs_api::Path::new(&cfg.root).ok()?;
                 let info = client.fs_client.get_mount_info(&root).await.ok()??;

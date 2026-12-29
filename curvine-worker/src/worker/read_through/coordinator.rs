@@ -49,6 +49,23 @@ pub(super) async fn write(
     if matches!(reply, Err(ReadFailure::Unavailable)) {
         reply = peer.call(prepare.clone()).await;
     }
+    // The permit and all deadlines belong to the first request. No writer
+    // starts until the exact AddBlock has been applied on this leader.
+    while let Ok(response) = &reply {
+        if response.prepare_pending != Some(true) {
+            break;
+        }
+        if prepare.leader_term.is_none() || response.block.is_some() || response.attempt.is_some() {
+            reply = Err(ReadFailure::Invalid);
+            break;
+        }
+        reply = tokio::time::timeout_at(deadline, async {
+            sleep(Duration::from_millis(20)).await;
+            peer.call(prepare.clone()).await
+        })
+        .await
+        .unwrap_or(Err(ReadFailure::Unavailable));
+    }
     let allocation = reply.ok().and_then(|r| {
         Some((
             r.block?,
