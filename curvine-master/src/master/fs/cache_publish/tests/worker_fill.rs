@@ -852,7 +852,7 @@ fn read_through_worker_fill_boundaries() {
     for (len, off) in [(0, 0), (b + 1, 0), (b, 1)] {
         assert!(mount.route(len, off, true) != Route::Proxy);
     }
-    assert!(fs.fs_dir.read().fills.as_ref().unwrap().current.is_none());
+    assert!(fs.fs_dir.read().fills.as_ref().unwrap().current.is_empty());
     for len in [1, FRAME - 1, FRAME, FRAME + 1, b as usize - 1, b as usize] {
         run(len, Case::Publish);
     }

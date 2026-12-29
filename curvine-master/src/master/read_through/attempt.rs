@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Single-writer PoC. All mutations are serialized by the namespace write guard.
+//! Per-worker attempts with mount-wide target and replay fences. All mutations are serialized by the namespace write guard.
 use super::{authority::ReadView, Grants, Outcome, Request, Utils};
 use curvine_config::read_through::ReadObject;
 use lru::LruCache;
@@ -71,6 +71,7 @@ impl Attempt {
 }
 
 struct Owner {
+    path: String,
     ticket: String,
     lease: Weak<()>,
     phase: Phase,
@@ -81,7 +82,7 @@ pub struct Attempts {
     pub(crate) epoch: Epoch,
     generation: u64,
     book: Grants,
-    owner: Option<Owner>,
+    owners: std::collections::HashMap<u32, Owner>,
     replay_limit: usize,
     replay: LruCache<(String, u64), Instant>,
 }
@@ -93,19 +94,27 @@ impl Attempts {
             generation,
             book: Grants::new(1, ttl)?,
             replay_limit: std::num::NonZeroUsize::new(capacity)?.get(),
-            // Grow on demand. issue() reserves space before admitting the
-            // sole active grant, so no live key is automatically evicted.
+            // Insert on issue, never on completion: even out-of-order exits
+            // preserve FIFO expiry without evicting a live key.
             replay: LruCache::unbounded(),
-            owner: None,
+            owners: Default::default(),
         })
     }
+    pub(crate) fn set_limit(&mut self, workers: usize) {
+        self.book.capacity = workers.clamp(1, 4);
+    }
+
+    pub(crate) fn parallel(&self) -> bool {
+        self.book.capacity > 1
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     pub fn invalidate(&mut self) {
         self.generation = self.generation.saturating_add(1);
-        if let Some(owner) = self.owner.as_mut() {
+        for owner in self.owners.values_mut() {
             owner.phase = Phase::Aborted;
         }
         // Keep replay records until their original expiry.
@@ -125,11 +134,7 @@ impl Attempts {
         Ok(())
     }
 
-    // Only the trial uses this single-slot book. Preserve replay protection
-    // without pinning a finished grant, the object path or a worker session.
     fn reap(&mut self, now: Instant) {
-        // A fixed TTL and one active writer keep deadlines in insertion
-        // order. contains() is deliberately non-promoting on replay.
         while self
             .replay
             .peek_lru()
@@ -137,13 +142,20 @@ impl Attempts {
         {
             self.replay.pop_lru();
         }
-        if let Some(o) = self.owner.take() {
-            self.book.finish(&o.ticket);
-        }
-        if let Some((key, until)) = self.book.take_finished_trial(now) {
-            debug_assert!(self.replay.len() < self.replay_limit);
-            self.replay.put(key, until);
-        }
+        self.owners.retain(|_, o| {
+            if o.lease.strong_count() == 0 {
+                self.book.finish(&o.ticket);
+                return false;
+            }
+            true
+        });
+        self.book.reap_trial(now);
+    }
+
+    fn busy(&self, v: &ReadView<'_>) -> bool {
+        self.owners.len() >= self.book.capacity
+            || self.owners.contains_key(&v.worker)
+            || self.owners.values().any(|o| o.path == v.target)
     }
 
     pub(crate) fn acquire(
@@ -167,10 +179,10 @@ impl Attempts {
         r: &Request,
     ) -> Result<super::Grant, Outcome> {
         self.validate(v)?;
-        if self.live_writer() {
+        self.reap(now);
+        if self.busy(v) {
             return Err(Outcome::RtBusy);
         }
-        self.reap(now);
         let key = (
             v.principal.ok_or(Outcome::RtDenied)?.to_owned(),
             r.request_id,
@@ -183,7 +195,9 @@ impl Attempts {
         }
         let reply = v.acquire(&mut self.book, now, r);
         let why = reply.outcome();
-        reply.grant.ok_or(why)
+        let grant = reply.grant.ok_or(why)?;
+        self.replay.put(key, now + self.book.ttl);
+        Ok(grant)
     }
 
     pub fn claim(
@@ -194,20 +208,20 @@ impl Attempts {
         parent: i64,
     ) -> Result<Attempt, Outcome> {
         self.validate(v)?;
-        if self
-            .owner
-            .as_ref()
-            .is_some_and(|o| o.lease.strong_count() != 0)
-        {
+        if self.busy(v) {
             return Err(Outcome::RtBusy);
         }
         let object = v.claim(&mut self.book, now, ticket)?;
         let lease = Arc::new(());
-        self.owner = Some(Owner {
-            ticket: ticket.into(),
-            lease: Arc::downgrade(&lease),
-            phase: Phase::Claimed,
-        });
+        self.owners.insert(
+            v.worker,
+            Owner {
+                path: v.target.to_owned(),
+                ticket: ticket.into(),
+                lease: Arc::downgrade(&lease),
+                phase: Phase::Claimed,
+            },
+        );
         Ok(Attempt {
             id: Utils::uuid(),
             object,
@@ -222,9 +236,11 @@ impl Attempts {
     }
 
     fn owns(&self, a: &Attempt) -> bool {
-        self.owner
-            .as_ref()
-            .is_some_and(|o| o.lease.ptr_eq(&Arc::downgrade(&a.lease)) && o.ticket == a.ticket)
+        self.owners.get(&a.worker).is_some_and(|o| {
+            o.path == a.object.target()
+                && o.lease.ptr_eq(&Arc::downgrade(&a.lease))
+                && o.ticket == a.ticket
+        })
     }
 
     #[cfg(test)]
@@ -233,17 +249,13 @@ impl Attempts {
     }
 
     pub(crate) fn awaiting_publication(&self) -> bool {
-        self.live_writer()
-            && self
-                .owner
-                .as_ref()
-                .is_some_and(|o| o.phase == Phase::Publishing)
+        self.owners
+            .values()
+            .any(|o| o.phase == Phase::Publishing && o.lease.strong_count() != 0)
     }
 
     pub fn live_writer(&self) -> bool {
-        self.owner
-            .as_ref()
-            .is_some_and(|o| o.lease.strong_count() != 0)
+        self.owners.values().any(|o| o.lease.strong_count() != 0)
     }
 
     pub fn phase(&mut self, now: Instant, epoch: Epoch, a: &Attempt) -> Result<Phase, Outcome> {
@@ -255,7 +267,7 @@ impl Attempts {
             // The first rename is already fenced. Expiry cannot undo that
             // intent or prevent checking its exact journal acknowledgement.
             if let Some(phase @ (Phase::Publishing | Phase::Confirmed)) =
-                self.owner.as_ref().map(|o| o.phase)
+                self.owners.get(&a.worker).map(|o| o.phase)
             {
                 return Ok(phase);
             }
@@ -274,7 +286,7 @@ impl Attempts {
         {
             return Err(Outcome::RtStale);
         }
-        Ok(self.owner.as_ref().unwrap().phase)
+        Ok(self.owners.get(&a.worker).unwrap().phase)
     }
 
     pub fn advance(
@@ -295,7 +307,7 @@ impl Attempts {
         ) {
             return Err(Outcome::RtStale);
         }
-        self.owner.as_mut().unwrap().phase = next;
+        self.owners.get_mut(&a.worker).unwrap().phase = next;
         if matches!(next, Confirmed | Unknown) {
             self.book.finish(&a.ticket)
         }
@@ -306,7 +318,7 @@ impl Attempts {
         if !self.owns(a) {
             return false;
         }
-        let o = self.owner.as_mut().unwrap();
+        let o = self.owners.get_mut(&a.worker).unwrap();
         if !matches!(o.phase, Phase::Claimed | Phase::Writing | Phase::Sealed) {
             return false;
         }

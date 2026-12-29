@@ -857,3 +857,42 @@ fn read_through_confirmation_slots_do_not_evict_or_cross_ack() {
     assert!(!journal.fill_confirmed("/cache/.curvine-rt-stage/delete", None, 7));
     assert!(!journal.allocation_room(|_| false));
 }
+
+#[test]
+fn read_through_attempts_keep_mount_fences_with_independent_workers() {
+    let (mut log, fs, m) = logged();
+    multi_workers(&fs);
+    fs.fs_dir.write().trial().unwrap().attempts.set_limit(4);
+    let a = claim(&fs, &m, 1);
+    let ra = allocate(&fs, &a);
+    let (mut v, mut q) = read_request(&fs, &m, 2, 42, 2, "s");
+    assert!(fs.claim_fill(&v, &q).is_err());
+    v.target = "/cache/other";
+    q.path = v.target.into();
+    q.request_id = 1;
+    assert!(fs.claim_fill(&v, &q).is_err());
+    v.principal = Some("other");
+    let b = fs.claim_fill(&v, &q).unwrap();
+    let rb = allocate(&fs, &b);
+    log.apply(&fs);
+    assert!(fs.allocation_ready(&b, rb.block).unwrap());
+    assert!(fs.allocation_ready(&a, ra.block).unwrap());
+    assert!(fs.allocation_ready(&a, rb.block).is_err());
+    assert!(fs.abort_stage(&a).unwrap());
+    assert!(!fs.abort_stage(&a).unwrap());
+    drop(a);
+    assert!(fs.allocation_ready(&b, rb.block).unwrap());
+    fs.seal_stage(&b, rb).unwrap();
+    assert_eq!(fs.publish_stage(&b).unwrap(), Publication::Unknown);
+    log.apply(&fs);
+    assert_eq!(fs.confirm_publication(&b).unwrap(), Publication::Published);
+    assert!(fs.file_status(v.target).unwrap().is_complete);
+    assert!(fs.file_status("/cache/object").is_err());
+    drop(b);
+    v.principal = Some("test");
+    v.target = "/cache/object";
+    q.path = v.target.into();
+    assert!(fs.claim_fill(&v, &q).is_err());
+    q.request_id = 3;
+    assert!(fs.claim_fill(&v, &q).is_ok());
+}

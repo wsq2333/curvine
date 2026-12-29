@@ -57,7 +57,7 @@ pub(crate) struct Trial {
     pub(super) fail_location_write: bool,
     deletion: Option<PendingDelete>,
     ttl_ms: i64,
-    current: Option<Stage>,
+    current: std::collections::HashMap<u32, Stage>,
     writers: std::collections::HashMap<i64, StageWriter>,
     tracker: Weak<Mutex<NewCacheFiles>>,
     eligible: Option<i64>,
@@ -110,7 +110,7 @@ impl FsDir {
     fn check_writers(&mut self, wm: &WorkerManager) -> FsResult<()> {
         let now = Instant::now();
         let lost = self.fills.as_ref().is_some_and(|t| {
-            t.current.iter().any(|s| {
+            t.current.values().any(|s| {
                 s.issued.is_some_and(|until| {
                     now >= until
                         || t.writers.get(&s.inode).is_none_or(|w| {
@@ -296,7 +296,8 @@ impl MasterFilesystem {
             return err_box!("invalid or duplicate trial mount");
         }
         Self::check_fill_mount(&d, &mount)?;
-        let attempts = Attempts::new(epoch, generation, REPLAY_LIMIT, ttl).ok_or_else(stale)?;
+        let mut attempts = Attempts::new(epoch, generation, REPLAY_LIMIT, ttl).ok_or_else(stale)?;
+        attempts.set_limit(1);
         let staging = format!("{root}/{STAGING}");
         if self.mount_table.path_is_under_bind_view(root)
             || self.mount_table.bind_view_source_ancestor(root)?.is_some()
@@ -332,7 +333,7 @@ impl MasterFilesystem {
             fail_location_write: false,
             deletion: None,
             ttl_ms: i64::try_from(ttl.as_millis()).map_err(|_| stale())?,
-            current: None,
+            current: Default::default(),
             writers: Default::default(),
             tracker: Arc::downgrade(&self.new_cache_files),
             eligible: None,
@@ -386,7 +387,7 @@ impl MasterFilesystem {
             .fill_overdue(Instant::now(), Duration::ZERO);
         let room = d.journal_writer.allocation_room(|path| {
             d.fills.as_ref().is_some_and(|t| {
-                t.current.iter().any(|s| {
+                t.current.values().any(|s| {
                     s.path == path
                         && t.writers
                             .get(&s.inode)
@@ -396,7 +397,7 @@ impl MasterFilesystem {
         });
         let t = d.trial()?;
         if !room
-            || (t.multi && (t.deletion.is_some() || pending))
+            || (t.multi && !t.attempts.parallel() && (t.deletion.is_some() || pending))
             || epoch != t.attempts.epoch
             || v.mount.info().mount_id != t.mount.info().mount_id
             || t.mount.fingerprint() != v.mount.fingerprint()
@@ -504,8 +505,7 @@ impl FsDir {
     pub(super) fn allocating_stage(&self, path: &str, id: i64) -> bool {
         self.fills
             .as_ref()
-            .and_then(|t| t.current.as_ref())
-            .is_some_and(|s| s.path == path && s.inode == id)
+            .is_some_and(|t| t.current.values().any(|s| s.path == path && s.inode == id))
     }
     pub(super) fn halt_fill(&mut self) {
         if let Some(t) = self.fills.as_mut() {
@@ -541,7 +541,7 @@ impl FsDir {
     }
     fn stage_path(&self, a: &Attempt) -> FsResult<InodePath> {
         let t = self.fills.as_ref().ok_or_else(stale)?;
-        let st = t.current.as_ref().ok_or_else(stale)?;
+        let st = t.current.get(&a.worker).ok_or_else(stale)?;
         let inp = raw(self, &st.path)?;
         let n = inp.get_last_inode().ok_or_else(stale)?;
         let p = inp.get_inode(-2).ok_or_else(stale)?;
@@ -580,7 +580,7 @@ impl MasterFilesystem {
             return Err(stale());
         }
         let expected = t.root_id;
-        t.current = None;
+        t.current.remove(&a.worker);
         let now = LocalTime::mills() as i64;
         let deadline = now.saturating_add(t.ttl_ms);
         let mut opts = CreateFileOpts::with_create(false);
@@ -651,14 +651,17 @@ impl MasterFilesystem {
                 lease: a.writer(),
             },
         );
-        d.trial()?.current = Some(Stage {
-            path,
-            inode,
-            marker,
-            block: None,
-            issued: None,
-            sealed: None,
-        });
+        d.trial()?.current.insert(
+            a.worker,
+            Stage {
+                path,
+                inode,
+                marker,
+                block: None,
+                issued: None,
+                sealed: None,
+            },
+        );
         Ok(inode)
     }
 }
@@ -679,7 +682,11 @@ impl MasterFilesystem {
         let t = d.trial()?;
         let aborted = t.attempts.abort(a);
         if aborted {
-            if let Some(st) = t.current.as_mut().filter(|s| s.marker.attempt == a.id) {
+            if let Some(st) = t
+                .current
+                .get_mut(&a.worker)
+                .filter(|s| s.marker.attempt == a.id)
+            {
                 st.issued = None;
             }
         }
@@ -693,7 +700,7 @@ impl MasterFilesystem {
         if !t.multi
             || t.attempts.epoch != epoch
             || t.attempts.generation() != a.object.generation()
-            || !t.current.as_ref().is_some_and(|s| {
+            || !t.current.get(&a.worker).is_some_and(|s| {
                 s.marker.attempt == a.id && s.sealed.is_none() && s.issued.is_none()
             })
         {
@@ -1042,7 +1049,7 @@ impl MasterFilesystem {
         let src = d.stage_path(a)?;
         let mut n = src.get_last_inode().ok_or_else(stale)?;
         let t = d.trial()?;
-        let st = t.current.as_ref().ok_or_else(stale)?;
+        let st = t.current.get(&a.worker).ok_or_else(stale)?;
         st.check_receipt(a, &r)?;
         live(&wm, a)?;
         if phase == Phase::Sealed && st.sealed.as_ref() == Some(&r) {
@@ -1085,7 +1092,7 @@ impl MasterFilesystem {
         let result = (|| {
             let epoch = self.fill_epoch(&d)?;
             let t = d.trial()?;
-            let st = t.current.as_mut().ok_or_else(stale)?;
+            let st = t.current.get_mut(&a.worker).ok_or_else(stale)?;
             st.sealed = Some(r);
             st.issued = None;
             t.attempts
@@ -1152,7 +1159,9 @@ impl MasterFilesystem {
         use Publication::*;
         if d.fills.as_ref().is_some_and(|t| {
             t.state == TrialState::Halted
-                && t.current.as_ref().is_some_and(|s| s.marker.attempt == a.id)
+                && t.current
+                    .get(&a.worker)
+                    .is_some_and(|s| s.marker.attempt == a.id)
         }) {
             return Ok(Unknown);
         }
@@ -1169,7 +1178,7 @@ impl MasterFilesystem {
         let st = d
             .fills
             .as_ref()
-            .and_then(|t| t.current.as_ref())
+            .and_then(|t| t.current.get(&a.worker))
             .ok_or_else(stale)?;
         if st.marker.attempt != a.id {
             return Ok(Stale);
@@ -1280,7 +1289,7 @@ impl MasterFilesystem {
             return Err(stale());
         }
         d.stage_path(a)?;
-        let st = d.trial()?.current.as_mut().ok_or_else(stale)?;
+        let st = d.trial()?.current.get_mut(&a.worker).ok_or_else(stale)?;
         if st.issued.is_some_and(|old| old != until) {
             return Err(stale());
         }
@@ -1296,7 +1305,7 @@ impl MasterFilesystem {
             .trial()
             .unwrap()
             .current
-            .as_mut()
+            .get_mut(&a.worker)
             .filter(|s| s.marker.attempt == a.id && s.issued.is_some())
         {
             st.issued = Some(Instant::now());
@@ -1349,7 +1358,7 @@ impl MasterFilesystem {
                 return Err(stale());
             }
         }
-        if let Some(b) = &d.trial()?.current.as_ref().ok_or_else(stale)?.block {
+        if let Some(b) = &d.trial()?.current.get(&a.worker).ok_or_else(stale)?.block {
             if f.block_ids() != [b.id] {
                 return Err(stale());
             }
@@ -1386,7 +1395,11 @@ impl MasterFilesystem {
             d.trial()?.attempts.abort(a);
             return Err(stale());
         }
-        d.trial()?.current.as_mut().ok_or_else(stale)?.block = Some(b.clone());
+        d.trial()?
+            .current
+            .get_mut(&a.worker)
+            .ok_or_else(stale)?
+            .block = Some(b.clone());
         Ok(b)
     }
 }
@@ -1410,7 +1423,10 @@ impl Drop for Trial {
 impl MasterFilesystem {
     fn revoke_fill_credit(&self, a: &Attempt) {
         if let Some(t) = self.fs_dir.write().fills.as_mut() {
-            if t.current.as_ref().is_some_and(|s| s.marker.attempt == a.id) {
+            if t.current
+                .get(&a.worker)
+                .is_some_and(|s| s.marker.attempt == a.id)
+            {
                 t.revoke();
             }
         }
@@ -1424,7 +1440,7 @@ impl MasterFilesystem {
         let st = d
             .fills
             .as_ref()
-            .and_then(|t| t.current.as_ref())
+            .and_then(|t| t.current.get(&a.worker))
             .ok_or_else(stale)?;
         st.verify_sealed(d, n.as_ref(), a)?;
         let f = n.as_file_ref()?;

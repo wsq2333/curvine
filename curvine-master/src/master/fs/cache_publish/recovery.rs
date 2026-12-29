@@ -50,7 +50,14 @@ impl MasterFilesystem {
         {
             return Err(stale());
         }
-        let stage = t.current.as_ref();
+        if t.current.len() > 1
+            || t.writers
+                .values()
+                .any(|w| w.worker != worker || w.session != session)
+        {
+            return Err(stale());
+        }
+        let stage = t.current.get(&worker);
         Ok(Retired {
             mount: t.mount.clone(),
             writer,

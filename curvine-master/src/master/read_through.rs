@@ -80,28 +80,23 @@ impl Grants {
 
     #[cfg(feature = "read-through-poc")]
     fn finish_trial(&mut self) {
-        debug_assert_eq!(self.capacity, 1);
-        if let Some((_, ticket)) = self.expiry.front().cloned() {
+        for (_, ticket) in self.expiry.clone() {
             self.finish(&ticket);
         }
     }
 
-    // Only the isolated single-writer trial compresses retired grants.
-    // Multi-ticket callers retain the original entries through expiry.
+    // Attempts keeps its own mount-wide replay keys in issue order.
     #[cfg(feature = "read-through-poc")]
-    fn take_finished_trial(&mut self, now: Instant) -> Option<((String, u64), Instant)> {
-        debug_assert_eq!(self.capacity, 1);
+    fn reap_trial(&mut self, now: Instant) {
         self.expire(now);
-        let (_, ticket) = self.expiry.front()?;
-        if !self.entries.get(ticket)?.finished {
-            return None;
-        }
-        let (until, ticket) = self.expiry.pop_front()?;
-        let entry = self.entries.remove(&ticket)?;
-        let key = (entry.principal, entry.request.request_id);
-        self.requests.remove(&key);
-        // finish() already released the path, which may have a successor.
-        Some((key, until))
+        self.expiry.retain(|(_, ticket)| {
+            if self.entries.get(ticket).is_some_and(|e| e.finished) {
+                let e = self.entries.remove(ticket).unwrap();
+                self.requests.remove(&(e.principal, e.request.request_id));
+                return false;
+            }
+            true
+        });
     }
 
     pub fn issue(

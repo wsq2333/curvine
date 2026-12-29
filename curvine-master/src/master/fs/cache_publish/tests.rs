@@ -2245,7 +2245,7 @@ fn read_through_disk_multiblock_miss_does_not_allocate() {
     );
     assert!(fs.claim_fill(&v, &r).is_err());
     assert_eq!(balance(&fs), 0);
-    assert!(fs.fs_dir.read().fills.as_ref().unwrap().current.is_none());
+    assert!(fs.fs_dir.read().fills.as_ref().unwrap().current.is_empty());
 }
 
 #[test]
