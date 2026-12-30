@@ -89,7 +89,8 @@ def change(old, edits):
 
 def increasing(old, new):
     before, after = validate(old), validate(new)
-    return not after["pause_new"] and (before["pause_new"] or any(
+    # A wider limit hidden inside a pause must still pass the increase gate.
+    return ((before["pause_new"] and not after["pause_new"]) or any(
         after[k] > before[k] for k in RANGES.keys() - {"revision", "recover_windows"}
     ) or after["recover_windows"] < before["recover_windows"])
 
@@ -97,6 +98,61 @@ def increasing(old, new):
 def read(url):
     with urllib.request.urlopen(url, timeout=2) as response:
         return response.read().decode()
+
+
+def topology(path, text):
+    cfg = validate(text)
+    try:
+        poc = tomllib.loads(path.read_text())["read_through_poc"]
+        topo = poc["topology"]
+        if (type(poc["mount_id"]) is not int or poc["mount_id"] != cfg["mount_id"]
+                or topo["cluster"] != cfg["cluster"]):
+            raise ValueError("tuning scope differs from static topology")
+        result = {}
+        for role, count, bits in (("master", 3, 64), ("worker", 4, 32)):
+            ids = [entry["id"] for entry in topo[role + "s"]]
+            if (len(ids) != count or any(type(n) is not int or not 0 < n < 2**bits for n in ids)
+                    or len(set(ids)) != count):
+                raise ValueError(f"need {count} distinct {role} IDs")
+            result[role] = set(ids)
+        return result
+    except (KeyError, TypeError, tomllib.TOMLDecodeError) as error:
+        raise ValueError("invalid static read-through topology") from error
+
+
+def identities(metrics, members):
+    # The exporter sorts labels. Accept either order, but exactly one active series.
+    remaining = {k: set(ids) for k, ids in members.items()}
+    ids = []
+    for i, body in enumerate(metrics):
+        role = "master" if i < 3 else "worker"
+        rows = [row for row in body.splitlines() if row.startswith("read_through_node_info{")]
+        if len(rows) != 1:
+            raise ValueError(f"endpoint {i + 1}: need one node identity")
+        match = re.fullmatch(r'read_through_node_info\{(.+)\}\s+1(?:\.0+)?', rows[0])
+        labels = sorted(match[1].split(",")) if match else []
+        if len(labels) != 2 or labels[1] != f'role="{role}"':
+            raise ValueError(f"endpoint {i + 1}: wrong role or invalid identity")
+        node = re.fullmatch(r'node_id="([1-9][0-9]{0,19})"', labels[0])
+        if not node or int(node[1]) not in remaining[role]:
+            raise ValueError(f"endpoint {i + 1}: duplicate or unknown {role}")
+        ids.append(int(node[1]))
+        remaining[role].remove(ids[-1])
+    if any(remaining.values()):
+        raise ValueError("incomplete node set")
+    return ids
+
+
+def snapshots(urls, members):
+    metrics, unavailable = [], []
+    for i, url in enumerate(urls, 1):
+        try:
+            metrics.append(read(url))
+        except OSError:
+            unavailable.append(i)
+    if unavailable:
+        raise OSError(f"unreachable endpoint(s) {unavailable}")
+    return metrics, identities(metrics, members)
 
 
 class Pending(ValueError):
@@ -107,17 +163,17 @@ class Pending(ValueError):
         self.leader = leader
 
 
-def sample(urls, text, expected=None):
+def sample(urls, text, members, expected=None):
     roles = [json.loads(read(urljoin(u, "/api/overview")))["master_state"] for u in urls[:3]]
     if sorted(roles) != ["Active", "Standby", "Standby"]:
         raise ValueError("unstable leadership")
-    metrics = [read(url) for url in urls]
+    metrics, ids = snapshots(urls, members)
     index = roles.index("Active")
     g = state(metrics[index])
     terms = re.findall(r"^journal_term\s+([0-9]+)$", metrics[index], re.M)
     if len(terms) != 1 or int(terms[0]) == 0:
         raise ValueError("missing leader term")
-    leader = (index, int(terms[0]))
+    leader = (ids[index], int(terms[0]))
     if expected is not None and leader != expected:
         raise ValueError("leader or term changed")
     if g.get("overloaded") != 0 or g.get("fill_halted") != 0 or g.get("fill_halt_reason") != 0:
@@ -138,22 +194,25 @@ def sample(urls, text, expected=None):
     return leader, end, samples, above, lag
 
 
-def healthy_leader(urls, text, expected=None):
-    first = sample(urls, text, expected)
-    if first != sample(urls, text, first[0]):
+def healthy_leader(urls, text, members, expected=None):
+    first = sample(urls, text, members, expected)
+    if first != sample(urls, text, members, first[0]):
         raise Pending("RPC window changed during verification", first[0])
     return first[0]
 
 
-def wait_ready(urls, text, increase, expected=None):
+def wait_ready(urls, text, members, increase, expected=None):
     deadline = time.monotonic() + 120
     reason = "not converged"
     while time.monotonic() < deadline:
         try:
             if increase:
-                return healthy_leader(urls, text, expected)
-            if all(applied(read(url), text) for url in urls):
+                return healthy_leader(urls, text, members, expected)
+            metrics, _ = snapshots(urls, members)
+            missing = [i for i, body in enumerate(metrics, 1) if not applied(body, text)]
+            if not missing:
                 return None
+            reason = f"unconfirmed endpoints {missing}"
         except Pending as error:
             expected = error.leader
             reason = str(error)
@@ -169,6 +228,7 @@ def main():
     p.add_argument("--namespace", required=True)
     p.add_argument("--configmap", required=True)
     p.add_argument("--apply", action="store_true")
+    p.add_argument("--topology", type=Path, help="static PoC TOML required for --apply")
     p.add_argument("--metrics", action="append", default=[], help="one URL per endpoint, masters first")
     p.add_argument("settings", nargs="+")
     args = p.parse_args()
@@ -181,15 +241,22 @@ def main():
         return
     if len(set(args.metrics)) != 7 or len(args.metrics) != 7:
         p.error("need distinct URLs for 3 Masters and 4 Workers")
+    if not args.topology:
+        p.error("--apply requires --topology")
     increase = increasing(old, text)
-    leader = wait_ready(args.metrics, old, True) if increase else None
+    try:
+        # change() forbids edits to the cluster and mount.
+        members = topology(args.topology, old)
+        leader = wait_ready(args.metrics, old, members, True) if increase else None
+    except (ValueError, OSError) as error:
+        p.error(str(error))
     patch = [{"op": "test", "path": "/metadata/resourceVersion",
               "value": doc["metadata"]["resourceVersion"]},
              {"op": "replace", "path": "/data/tuning.toml", "value": text}]
     subprocess.run(base + ["patch", "configmap", args.configmap, "--type=json", "-p", json.dumps(patch)],
                    check=True)
     try:
-        wait_ready(args.metrics, text, increase, leader)
+        wait_ready(args.metrics, text, members, increase, leader)
     except ValueError as error:
         raise SystemExit(f"ConfigMap updated but unconfirmed: {error}. Stop increasing load.") from error
     print("All seven endpoints applied revision", validate(text)["revision"])

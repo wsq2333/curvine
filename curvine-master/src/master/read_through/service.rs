@@ -1083,6 +1083,7 @@ pub(crate) async fn listen_cluster(
         },
         stop,
     );
+    rt::node("master", id);
     Ok(())
 }
 

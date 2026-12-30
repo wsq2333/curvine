@@ -32,6 +32,20 @@ static STATE: LazyLock<GaugeVec> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static NODE: LazyLock<GaugeVec> = LazyLock::new(|| {
+    Metrics::new_gauge_vec(
+        "read_through_node_info",
+        "Configured read-through node identity",
+        &["role", "node_id"],
+    )
+    .unwrap()
+});
+
+/// Keep the full u64 Raft ID out of the floating-point sample value.
+pub fn node(role: &'static str, id: u64) {
+    NODE.with_label_values(&[role, &id.to_string()]).set(1);
+}
+
 static TIMES: LazyLock<HistogramVec> = LazyLock::new(|| {
     Metrics::new_histogram_vec(
         "read_through_duration_us",

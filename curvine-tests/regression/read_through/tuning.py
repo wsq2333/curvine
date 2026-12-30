@@ -14,7 +14,7 @@ from failover import Failover, POINTS, SIZE
 from multi_worker import MASTERS, WORKERS
 from origin import Origin, single
 from runner import Sandbox, check, wait_for
-from tune import EXAMPLE, Pending, applied, change, state, healthy_leader, validate
+from tune import EXAMPLE, Pending, applied, change, state, healthy_leader, topology, validate
 
 
 class Tuned(Failover):
@@ -124,19 +124,27 @@ class Tuned(Failover):
             return False
 
         urls = [f"http://127.0.0.1:{self.nodes[n]['web']}/metrics" for n in MASTERS + WORKERS]
+        members = topology(self.config("client", True), text)
         wait_for(lambda: tripped(0), 18, "no initial health window")
-        healthy_leader(urls, text)
+        aliases = urls[:3] + [f"{urls[3]}?alias={i}" for i in range(4)]
+        try:
+            healthy_leader(aliases, text, members)
+        except ValueError as error:
+            check("duplicate" in str(error), str(error))
+        else:
+            raise AssertionError("accepted duplicate worker")
+        healthy_leader(urls, text, members)
         text = change(text, ["rpc_baseline_us=1", "trip_windows=1", "recover_windows=1"])
         self.update(text)
         try:
-            healthy_leader(urls, text)
+            healthy_leader(urls, text, members)
         except Pending:
             pass
         else:
             raise AssertionError("accepted previous revision's RPC window")
         wait_for(lambda: tripped(1), 18, "missing RPC pressure trip")
         try:
-            healthy_leader(urls, text)
+            healthy_leader(urls, text, members)
         except ValueError as error:
             check("healthy leader" in str(error), str(error))
         else:
@@ -146,7 +154,7 @@ class Tuned(Failover):
         text = change(text, ["rpc_baseline_us=1000000"])
         self.update(text)
         wait_for(lambda: tripped(0), 18, "missing recovery")
-        check(MASTERS[healthy_leader(urls, text)[0]] == identity[1], "wrong monitoring endpoint")
+        check(MASTERS[healthy_leader(urls, text, members)[0] - 1] == identity[1], "wrong monitoring endpoint")
         hot = self.cold("/root/recovered", SIZE)
         # An expired writer remains fenced even after a valid new revision.
         hits = {w: self.arm(w, POINTS["disk"], 32000) for w in WORKERS}

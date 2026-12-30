@@ -20,11 +20,11 @@ use super::{
     EndpointBudget, ReadBudget,
 };
 use crate::block::BlockStore;
-use curvine_client_core::block::read_through_tuning::Tuning;
 use curvine_client_core::block::{
     read_through::ReadFailure,
     read_through_control::{binding, MasterPeers, Peer, IDLE, LIFE},
 };
+use curvine_client_core::block::{read_through_metrics as rt, read_through_tuning::Tuning};
 use curvine_config::read_through::{EligibleMount, PocConfig, ReadObject};
 use curvine_proto::{ReadThroughOutcome as Why, RtOp};
 use curvine_rpc::{
@@ -229,6 +229,9 @@ pub async fn listen(
         fills: Arc::new(FillBudget::tuned(tuning.clone())),
     });
     let mut view = svc.register(None).await?;
+    if cfg.topology.is_some() {
+        rt::node("worker", u64::from(id));
+    }
     if view.is_none() {
         log::warn!("read-through waiting for master registration");
     }
@@ -269,7 +272,6 @@ pub async fn listen(
                         break;
                     }
                     _ = sample.tick() => {
-                        use curvine_client_core::block::read_through_metrics as rt;
                         svc.fills.report();
                         let load=svc.reads.worker.load();
                         rt::gauge("worker_reads_used",load.sessions);
