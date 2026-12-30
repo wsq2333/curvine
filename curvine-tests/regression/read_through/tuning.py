@@ -14,7 +14,7 @@ from failover import Failover, POINTS, SIZE
 from multi_worker import MASTERS, WORKERS
 from origin import Origin, single
 from runner import Sandbox, check, wait_for
-from tune import EXAMPLE, applied, change, state, healthy_leader
+from tune import EXAMPLE, Pending, applied, change, state, healthy_leader, validate
 
 
 class Tuned(Failover):
@@ -116,15 +116,25 @@ class Tuned(Failover):
         def tripped(expected):
             self.unchanged("/root/resumed", SIZE, seen)
             gauges = state(self.metrics(identity[1]))
-            if gauges.get("overloaded") == expected and gauges.get("rpc_sample_valid") == 1:
+            if (gauges.get("overloaded") == expected and gauges.get("rpc_sample_valid") == 1
+                    and gauges.get("rpc_window_revision") == validate(text)["revision"]
+                    and gauges.get("rpc_window_term") == identity[0]):
                 return True
             time.sleep(0.35)
             return False
 
+        urls = [f"http://127.0.0.1:{self.nodes[n]['web']}/metrics" for n in MASTERS + WORKERS]
+        wait_for(lambda: tripped(0), 18, "no initial health window")
+        healthy_leader(urls, text)
         text = change(text, ["rpc_baseline_us=1", "trip_windows=1", "recover_windows=1"])
         self.update(text)
+        try:
+            healthy_leader(urls, text)
+        except Pending:
+            pass
+        else:
+            raise AssertionError("accepted previous revision's RPC window")
         wait_for(lambda: tripped(1), 18, "missing RPC pressure trip")
-        urls = [f"http://127.0.0.1:{self.nodes[n]['web']}/metrics" for n in MASTERS + WORKERS]
         try:
             healthy_leader(urls, text)
         except ValueError as error:
@@ -136,7 +146,7 @@ class Tuned(Failover):
         text = change(text, ["rpc_baseline_us=1000000"])
         self.update(text)
         wait_for(lambda: tripped(0), 18, "missing recovery")
-        check(MASTERS[healthy_leader(urls, text)] == identity[1], "wrong monitoring endpoint")
+        check(MASTERS[healthy_leader(urls, text)[0]] == identity[1], "wrong monitoring endpoint")
         hot = self.cold("/root/recovered", SIZE)
         # An expired writer remains fenced even after a valid new revision.
         hits = {w: self.arm(w, POINTS["disk"], 32000) for w in WORKERS}
@@ -163,9 +173,33 @@ class Tuned(Failover):
         print("PASS tuning, concurrent publication and drain", flush=True)
 
 
+class TunedFailover(Tuned):
+    """Run the four-writer failover fixture with RPC sampling enabled."""
+
+    def boot(self):
+        self.settings = self.box.path("tuning.toml")
+        super().boot()
+        text = EXAMPLE.read_text().replace("local-rt", "rt-process").replace(
+            "mount_id = 9", f"mount_id = {self.mount}")
+        self.update(text)
+
+    def check_paused(self, identity, path, key="/root/after-pause"):
+        super().check_paused(identity, path, key)
+        gauges = state(self.metrics(identity[1]))
+        check(gauges.get("fill_halted") == 1 and gauges.get("fill_halt_reason") == 3,
+              "new leader did not report failed activation")
+        if gauges.get("rpc_sample_valid"):
+            check(gauges["rpc_window_term"] == identity[0], "old leader window reused")
+
+
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, terminate)
     with Sandbox() as box, Origin(box) as source:
-        t = Tuned(box, source, *sys.argv[1:3])
+        mixed = sys.argv[3:] == ["mixed"]
+        t = (TunedFailover if mixed else Tuned)(box, source, *sys.argv[1:3])
         with t.monitor():
-            t.run()
+            if mixed:
+                t.mixed()
+                print("PASS tuned mixed failover", flush=True)
+            else:
+                t.run()

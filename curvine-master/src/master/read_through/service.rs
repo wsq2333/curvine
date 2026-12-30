@@ -1124,7 +1124,11 @@ fn serve_state((listener, keys): Endpoint, state: ListenerState, mut stop: onesh
     let tuning = state.tuning.clone();
     let tuned = state.cfg.as_ref().is_some_and(|c| c.tuning_file.is_some());
     if tuned {
-        super::admission::monitor(tuning.clone(), &state.pressure);
+        super::admission::monitor(
+            tuning.clone(),
+            &state.pressure,
+            state.fs.master_monitor.clone(),
+        );
     }
     let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let state = Arc::new(Mutex::new(state));

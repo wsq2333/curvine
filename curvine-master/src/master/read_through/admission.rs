@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Leader-only admission. Never gate the completion of an existing write.
+use crate::master::MasterMonitor;
 use curvine_client_core::block::{read_through_metrics as rt, read_through_tuning::Tuning};
 use curvine_config::read_through_tuning::Limits;
 use std::{
@@ -20,7 +21,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Safety stop is independent of operator pause and the pressure circuit.
@@ -156,20 +157,37 @@ impl Circuit {
     }
 }
 
-pub(super) fn monitor(tuning: Tuning, pressure: &Arc<AtomicBool>) {
+// A sample belongs to the interval between two cuts. Never relabel the
+// preceding interval with a new revision, even if its threshold is identical.
+#[derive(Default)]
+struct Window(Option<(u32, u64)>);
+
+impl Window {
+    fn cut(&mut self, revision: u32, term: u64, serving: bool, slow: Option<bool>) -> Option<bool> {
+        let current = (serving && term != 0 && revision != 0).then_some((revision, term));
+        let previous = std::mem::replace(&mut self.0, current);
+        slow.filter(|_| current.is_some() && current == previous)
+    }
+}
+
+pub(super) fn monitor(tuning: Tuning, pressure: &Arc<AtomicBool>, master: MasterMonitor) {
     let weak = Arc::downgrade(pressure);
     tokio::spawn(async move {
         let mut circuit = Circuit::default();
+        let mut window = Window::default();
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let Some(pressure) = weak.upgrade() else {
                 break;
             };
+            rt::gauge("rpc_sample_valid", 0);
             let c = tuning.get();
             if c.revision == 0 {
+                window = Window::default();
                 continue;
             }
             let Ok(m) = crate::master::Master::get_metrics() else {
+                window = Window::default();
                 pressure.store(true, Relaxed);
                 continue;
             };
@@ -181,13 +199,42 @@ pub(super) fn monitor(tuning: Tuning, pressure: &Arc<AtomicBool>) {
             let slow = m
                 .rt_samples
                 .window(c.rpc_baseline_us as u64 * c.rpc_factor_pct as u64 / 100);
+            let term = master.term();
+            let serving = master.is_serving() && master.term() == term;
+            let slow = window.cut(c.revision, term, serving, slow);
             let stopped = circuit.update(&c, lag, slow);
             pressure.store(stopped, Relaxed);
             rt::gauge("overloaded", stopped as usize);
             rt::gauge("lag_entries", lag);
-            rt::gauge("rpc_sample_valid", slow.is_some() as usize);
+            if slow.is_some() {
+                let end = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                rt::gauge("rpc_window_revision", c.revision as usize);
+                rt::gauge("rpc_window_term", term as usize);
+                rt::gauge("rpc_window_end_unix_s", end.as_secs() as usize);
+                rt::gauge("rpc_sample_valid", 1);
+            }
         }
     });
+}
+
+#[test]
+fn read_through_health_needs_two_matching_serving_cuts() {
+    let mut window = Window::default();
+    let healthy = Some(false);
+    assert_eq!(window.cut(1, 0, true, healthy), None);
+    assert_eq!(window.cut(1, 4, true, healthy), None);
+    assert_eq!(window.cut(1, 4, true, healthy), healthy);
+    // A concurrency-only edit must also fence the samples.
+    assert_eq!(window.cut(2, 4, true, healthy), None);
+    assert_eq!(window.cut(3, 4, true, healthy), None);
+    assert_eq!(window.cut(3, 4, true, None), None);
+    assert_eq!(window.cut(3, 4, true, Some(true)), Some(true));
+    assert_eq!(window.cut(3, 5, true, healthy), None);
+    assert_eq!(window.cut(3, 5, false, healthy), None);
+    assert_eq!(window.cut(3, 5, true, healthy), None);
+    assert_eq!(window.cut(3, 5, true, healthy), healthy);
 }
 
 #[test]

@@ -99,22 +99,68 @@ def read(url):
         return response.read().decode()
 
 
-def healthy_leader(urls, text):
-    # Do not count an idle follower as evidence of a healthy leader.
+class Pending(ValueError):
+    """Insufficient evidence. Never authorize a load increase on this result."""
+
+    def __init__(self, reason, leader):
+        super().__init__(reason)
+        self.leader = leader
+
+
+def sample(urls, text, expected=None):
     roles = [json.loads(read(urljoin(u, "/api/overview")))["master_state"] for u in urls[:3]]
     if sorted(roles) != ["Active", "Standby", "Standby"]:
         raise ValueError("unstable leadership")
     metrics = [read(url) for url in urls]
+    index = roles.index("Active")
+    g = state(metrics[index])
+    terms = re.findall(r"^journal_term\s+([0-9]+)$", metrics[index], re.M)
+    if len(terms) != 1 or int(terms[0]) == 0:
+        raise ValueError("missing leader term")
+    leader = (index, int(terms[0]))
+    if expected is not None and leader != expected:
+        raise ValueError("leader or term changed")
+    if g.get("overloaded") != 0 or g.get("fill_halted") != 0 or g.get("fill_halt_reason") != 0:
+        raise ValueError("need a healthy leader before increasing load")
     if not all(applied(m, text) for m in metrics):
-        raise ValueError("mixed revisions or config error")
-    leader = roles.index("Active")
-    gauges = state(metrics[leader])
-    if (gauges.get("fill_halted") != 0 or gauges.get("fill_halt_reason") != 0
-            or gauges.get("rpc_sample_valid") != 1 or gauges.get("overloaded") != 0
-            or gauges.get("lag_entries", float("inf")) >= validate(text)["raft_lag_entries"]
-            or gauges.get("rpc_above_threshold", float("inf")) * 100 > gauges.get("rpc_samples", 0)):
+        raise Pending("mixed revisions or config error", leader)
+    cfg = validate(text)
+    end = g.get("rpc_window_end_unix_s", 0)
+    samples = g.get("rpc_samples", 0)
+    above = g.get("rpc_above_threshold", -1)
+    if (g.get("rpc_sample_valid") != 1 or g.get("rpc_window_revision") != cfg["revision"]
+            or g.get("rpc_window_term") != leader[1] or not 0 <= time.time() - end <= 10
+            or samples <= 0 or not 0 <= above <= samples):
+        raise Pending("need a fresh complete leader RPC window", leader)
+    lag = g.get("lag_entries", float("inf"))
+    if lag >= cfg["raft_lag_entries"] or above * 100 > samples:
         raise ValueError("need a healthy leader RPC window before increasing load")
-    return leader
+    return leader, end, samples, above, lag
+
+
+def healthy_leader(urls, text, expected=None):
+    first = sample(urls, text, expected)
+    if first != sample(urls, text, first[0]):
+        raise Pending("RPC window changed during verification", first[0])
+    return first[0]
+
+
+def wait_ready(urls, text, increase, expected=None):
+    deadline = time.monotonic() + 120
+    reason = "not converged"
+    while time.monotonic() < deadline:
+        try:
+            if increase:
+                return healthy_leader(urls, text, expected)
+            if all(applied(read(url), text) for url in urls):
+                return None
+        except Pending as error:
+            expected = error.leader
+            reason = str(error)
+        except OSError as error:
+            reason = str(error)
+        time.sleep(1)
+    raise ValueError(f"could not verify rollout: {reason}")
 
 
 def main():
@@ -135,24 +181,20 @@ def main():
         return
     if len(set(args.metrics)) != 7 or len(args.metrics) != 7:
         p.error("need distinct URLs for 3 Masters and 4 Workers")
-    leader = healthy_leader(args.metrics, old) if increasing(old, text) else None
+    increase = increasing(old, text)
+    leader = wait_ready(args.metrics, old, True) if increase else None
     patch = [{"op": "test", "path": "/metadata/resourceVersion",
               "value": doc["metadata"]["resourceVersion"]},
              {"op": "replace", "path": "/data/tuning.toml", "value": text}]
     subprocess.run(base + ["patch", "configmap", args.configmap, "--type=json", "-p", json.dumps(patch)],
                    check=True)
-    end = time.monotonic() + 120
-    while time.monotonic() < end:
-        try:
-            if all(applied(read(url), text) for url in args.metrics):
-                if leader is not None and healthy_leader(args.metrics, text) != leader:
-                    raise SystemExit("Leader changed during rollout. Recheck before increasing load.")
-                print("All seven endpoints applied revision", validate(text)["revision"])
-                return
-        except OSError:
-            pass
-        time.sleep(1)
-    raise SystemExit("ConfigMap updated but not converged. Stop increasing load and reconcile revisions.")
+    try:
+        wait_ready(args.metrics, text, increase, leader)
+    except ValueError as error:
+        raise SystemExit(f"ConfigMap updated but unconfirmed: {error}. Stop increasing load.") from error
+    print("All seven endpoints applied revision", validate(text)["revision"])
+    if increase:
+        print("Verified current leader RPC window")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import patch
 
-from tune import EXAMPLE, applied, change, checksum, validate, healthy_leader, increasing
+from tune import Pending, wait_ready, EXAMPLE, applied, change, checksum, validate, healthy_leader, increasing
 
 
 class Document(unittest.TestCase):
@@ -40,17 +40,36 @@ class Document(unittest.TestCase):
         self.assertFalse(increasing(self.text, change(self.text, ["global_writers=16"])))
         urls = [f"http://node{i}/metrics" for i in range(7)]
         cfg = validate(self.text)
-        cfg.update(config_checksum=checksum(self.text), config_error=0, rpc_sample_valid=1, fill_halted=0, fill_halt_reason=0,
+        cfg.update(config_checksum=checksum(self.text), config_error=0, rpc_sample_valid=1,
+                   fill_halted=0, fill_halt_reason=0, rpc_window_revision=1,
+                   rpc_window_term=7, rpc_window_end_unix_s=100,
                    overloaded=0, rpc_above_threshold=0, rpc_samples=1, lag_entries=0)
         def fetch(url):
             if url.endswith("/overview"):
                 return '{"master_state":"Active"}' if "node1" in url else '{"master_state":"Standby"}'
-            return "\n".join(f'read_through_state{{item="{k}"}} {int(v)}'
+            return "journal_term 7\n" + "\n".join(f'read_through_state{{item="{k}"}} {int(v)}'
                              for k, v in cfg.items() if isinstance(v, int))
-        with patch("tune.read", side_effect=fetch):
-            self.assertEqual(healthy_leader(urls, self.text), 1)
-            for key, value in (("revision", 2), ("rpc_sample_valid", 0), ("overloaded", 1), ("fill_halted", 1)):
+        with patch("tune.read", side_effect=fetch), patch("tune.time.time", return_value=105):
+            self.assertEqual(healthy_leader(urls, self.text), (1, 7))
+            with self.assertRaisesRegex(ValueError, "term changed"):
+                healthy_leader(urls, self.text, (1, 6))
+            for key, value in (("revision", 2), ("rpc_sample_valid", 0), ("overloaded", 1),
+                               ("fill_halted", 1), ("rpc_window_revision", 2),
+                               ("rpc_window_term", 6), ("rpc_samples", 0),
+                               ("rpc_window_end_unix_s", 94), ("rpc_window_end_unix_s", 106)):
                 old, cfg[key] = cfg[key], value
                 with self.assertRaises(ValueError):
                     healthy_leader(urls, self.text)
                 cfg[key] = old
+
+    def test_window_must_be_stable_and_keep_term_while_waiting(self):
+        first = ((1, 7), 100, 19, 0, 0)
+        second = ((1, 7), 105, 21, 0, 0)
+        with patch("tune.sample", side_effect=[first, second, second, second]) as sample, \
+                patch("tune.time.sleep"):
+            self.assertEqual(wait_ready([], self.text, True), (1, 7))
+            self.assertEqual(sample.call_args_list[2].args[-1], (1, 7))
+        with patch("tune.sample", side_effect=[Pending("old", (1, 7)),
+                                              ValueError("term changed")]), patch("tune.time.sleep"):
+            with self.assertRaisesRegex(ValueError, "term changed"):
+                wait_ready([], self.text, True)
