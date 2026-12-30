@@ -221,7 +221,6 @@ impl Control {
         #[cfg(test)]
         let limits = self.test_limits.clone().unwrap_or(limits);
         self.grants.capacity = limits.grants;
-        self.grants.use_ttl = std::time::Duration::from_secs(limits.grant_ttl_s as u64);
         if limits.revision != 0 {
             self.grants.byte_limit = limits.grant_mib << 20;
         }
@@ -822,6 +821,7 @@ impl ListenerState {
                             epoch.term
                         );
                         self.blocked = true;
+                        super::admission::FillHealth::ActivationFailed.report();
                     }
                     if self.fs.paused_staging(cfg, epoch).unwrap_or(false) {
                         Why::RtBypass

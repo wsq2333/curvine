@@ -23,6 +23,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Safety stop is independent of operator pause and the pressure circuit.
+pub(crate) enum FillHealth {
+    Running = 0,
+    WriterUnproven = 1,
+    JournalDeadline = 2,
+    ActivationFailed = 3,
+    Halted = 4,
+}
+
+impl FillHealth {
+    pub(crate) fn report(self) {
+        rt::gauge("fill_halted", usize::from(!matches!(self, Self::Running)));
+        rt::gauge("fill_halt_reason", self as usize);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Bucket {
     last: Option<Instant>,

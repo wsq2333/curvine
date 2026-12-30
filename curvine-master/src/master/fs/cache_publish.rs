@@ -15,6 +15,7 @@
 //! Internal, opt-in single-mount experiment. No public RPC dispatch.
 use super::*;
 use crate::master::read_through::{
+    admission::FillHealth,
     attempt::{Attempt, Attempts, Epoch, Phase},
     authority::ReadView,
 };
@@ -103,7 +104,7 @@ impl FsDir {
             self.journal_writer
                 .fill_overdue(now, Duration::from_millis(t.ttl_ms as u64))
         }) {
-            self.pause_fill("journal deadline");
+            self.pause_fill(FillHealth::JournalDeadline, "journal deadline");
         }
     }
 
@@ -124,18 +125,22 @@ impl FsDir {
             })
         });
         if lost {
-            self.pause_fill("writable grant without writer exit proof");
+            self.pause_fill(
+                FillHealth::WriterUnproven,
+                "writable grant without writer exit proof",
+            );
             return Err(stale());
         }
         Ok(())
     }
 
-    fn pause_fill(&mut self, reason: &'static str) {
+    fn pause_fill(&mut self, health: FillHealth, reason: &'static str) {
         if let Some(t) = self.fills.as_mut() {
             if t.state == TrialState::Running && t.multi {
                 t.revoke();
                 t.paused_at = Some(t.attempts.generation());
                 t.state = TrialState::Halted;
+                health.report();
                 log::warn!("read-through paused: {}", reason);
             } else if !t.multi {
                 self.halt_fill();
@@ -342,6 +347,9 @@ impl MasterFilesystem {
             tracker: Arc::downgrade(&self.new_cache_files),
             eligible: Default::default(),
         }));
+        if multi && state == TrialState::Running {
+            FillHealth::Running.report();
+        }
         Ok(())
     }
 
@@ -536,6 +544,9 @@ impl FsDir {
     pub(super) fn halt_fill(&mut self) {
         if let Some(t) = self.fills.as_mut() {
             t.revoke();
+            if t.multi && t.state != TrialState::Halted {
+                FillHealth::Halted.report();
+            }
             t.paused_at = None;
             t.state = TrialState::Halted;
         }
@@ -858,7 +869,7 @@ impl MasterFilesystem {
                             owner.worker != loc.worker_id || owner.session != w.worker_session_id
                         }) {
                             drop(wm);
-                            d.pause_fill("staging session changed");
+                            d.pause_fill(FillHealth::WriterUnproven, "staging session changed");
                             return Err(stale());
                         }
                         let replica = (b.id, loc.worker_id, w.worker_session_id.clone());
@@ -929,7 +940,7 @@ impl MasterFilesystem {
                 .get_worker(*worker)
                 .is_none_or(|w| !w.is_live() || w.worker_session_id != *session)
             {
-                d.pause_fill("deletion session lost");
+                d.pause_fill(FillHealth::Halted, "deletion session lost");
                 return Err(stale());
             }
             if !p.dispatched {

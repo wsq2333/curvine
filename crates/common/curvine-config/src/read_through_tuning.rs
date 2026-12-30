@@ -40,7 +40,7 @@ macro_rules! limits {
                 if next.cluster != cluster || next.mount_id != mount || next.revision == 0 {
                     return Err("scope or revision");
                 }
-                $(if !($min..=$max).contains(&next.$key) { return Err(stringify!($key)); })*
+                $(if !($min..=$max).contains(&next.$key) { return Err(concat!(stringify!($key), " outside ", stringify!($min), "..=", stringify!($max))); })*
                 if next.worker_connections < next.worker_reads || next.done_records < next.global_writers {
                     return Err("incompatible limits");
                 }
@@ -55,7 +55,7 @@ macro_rules! limits {
 }
 limits! {
     grants: 4096, 256, 131072;
-    grant_ttl_s: 30, 5, 30;
+    grant_ttl_s: 30, 30, 30;
     grant_mib: 128, 8, 512;
     fill_replays: 32768, 256, 131072;
     done_records: 4096, 256, 131072;
@@ -109,6 +109,10 @@ recover_windows = 6
         let parse = |s: &str| Limits::parse(s, "local-rt", 9);
         assert_eq!(parse(example).unwrap().worker_writers, 8);
         for bad in [
+            "grant_ttl_s = 5",
+            "grant_ttl_s = 29",
+            "grant_ttl_s = 31",
+            "grant_ttl_s = false",
             "worker_reads = 0",
             "unknown = 3",
             "worker_reads = 65",

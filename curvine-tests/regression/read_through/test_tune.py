@@ -12,9 +12,15 @@ class Document(unittest.TestCase):
 
     def test_invalid_edits(self):
         for setting in ("unknown=true", "revision=0", "mount_id=8", "cluster=1",
-                        "grants=0", "worker_reads=128", "pause_new=0", "grant_ttl_s=31"):
+                        "grants=0", "worker_reads=128", "pause_new=0", "grant_ttl_s=5",
+                        "grant_ttl_s=29", "grant_ttl_s=31", "grant_ttl_s=true"):
             with self.assertRaises(ValueError):
                 change(self.text, [setting])
+
+    def test_fixed_grant_lifetime(self):
+        self.assertEqual(validate(self.text)["grant_ttl_s"], 30)
+        with self.assertRaises(ValueError):
+            validate(self.text.replace("grant_ttl_s = 30", ""))
 
     def test_effective_snapshot_and_rollback(self):
         updated = change(self.text, ["global_writers=1", "pause_new=true"])
@@ -34,7 +40,7 @@ class Document(unittest.TestCase):
         self.assertFalse(increasing(self.text, change(self.text, ["global_writers=16"])))
         urls = [f"http://node{i}/metrics" for i in range(7)]
         cfg = validate(self.text)
-        cfg.update(config_checksum=checksum(self.text), config_error=0, rpc_sample_valid=1,
+        cfg.update(config_checksum=checksum(self.text), config_error=0, rpc_sample_valid=1, fill_halted=0, fill_halt_reason=0,
                    overloaded=0, rpc_above_threshold=0, rpc_samples=1, lag_entries=0)
         def fetch(url):
             if url.endswith("/overview"):
@@ -43,7 +49,7 @@ class Document(unittest.TestCase):
                              for k, v in cfg.items() if isinstance(v, int))
         with patch("tune.read", side_effect=fetch):
             self.assertEqual(healthy_leader(urls, self.text), 1)
-            for key, value in (("revision", 2), ("rpc_sample_valid", 0), ("overloaded", 1)):
+            for key, value in (("revision", 2), ("rpc_sample_valid", 0), ("overloaded", 1), ("fill_halted", 1)):
                 old, cfg[key] = cfg[key], value
                 with self.assertRaises(ValueError):
                     healthy_leader(urls, self.text)

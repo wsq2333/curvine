@@ -57,15 +57,22 @@ class Tuned(Failover):
         text = EXAMPLE.read_text().replace("local-rt", "rt-process").replace(
             "mount_id = 9", f"mount_id = {self.mount}")
         self.update(text)
+        invalid = change(text, ["worker_reads=16"]).replace("grant_ttl_s = 30", "grant_ttl_s = 5")
+        self.replace(invalid)
+        wait_for(lambda: all(state(self.metrics(n)).get("config_error") == 1
+                             for n in pids), 6, "short deadline accepted")
+        check(all(state(self.metrics(n))["revision"] == 1 for n in pids), "partial deadline reload")
+        text = change(text, ["grant_ttl_s=30"])
+        self.update(text)
         self.replace(text.replace("worker_reads = 32", "worker_reads = 0"))
         wait_for(lambda: all(state(self.metrics(n)).get("config_error") == 1
                              for n in pids), 6, "bad update not rejected")
-        check(all(state(self.metrics(n))["revision"] == 1 for n in pids), "partial reload")
+        check(all(state(self.metrics(n))["revision"] == 2 for n in pids), "partial reload")
         self.replace(text.replace("pause_new = false", "pause_new = true"))
         time.sleep(2.4)
         check(all(state(self.metrics(n))["pause_new"] == 0 for n in pids), "same version changed")
         self.update(text)
-        delay = 16000
+        delay = 10500
         hits = {w: self.arm(w, POINTS["close"], delay) for w in WORKERS}
         held = {}
         start = time.monotonic()
@@ -130,7 +137,23 @@ class Tuned(Failover):
         self.update(text)
         wait_for(lambda: tripped(0), 18, "missing recovery")
         check(MASTERS[healthy_leader(urls, text)] == identity[1], "wrong monitoring endpoint")
-        self.cold("/root/recovered", SIZE)
+        hot = self.cold("/root/recovered", SIZE)
+        # An expired writer remains fenced even after a valid new revision.
+        hits = {w: self.arm(w, POINTS["disk"], 32000) for w in WORKERS}
+        path = "/root/expired"
+        self.fresh(path, SIZE)
+        mark = len(self.source.events)
+        check(self.call("read", path, SIZE, True) == ["read", str(SIZE), str(SIZE)], "bypass")
+        actor = next(e["actor"] for e in self.source.events[mark:] if e["method"] == "GET")
+        wait_for(hits[actor], 5, "disk fault missed")
+        def halted():
+            g = state(self.metrics(identity[1]))
+            return g.get("fill_halted") == 1 and g.get("fill_halt_reason") == 1
+        wait_for(halted, 40, "missing writer safety stop")
+        self.update(change(text, ["worker_reads=2"]))
+        check(halted(), "reload cleared safety stop")
+        self.check_paused(identity, path)
+        self.hit("/root/recovered", SIZE, *hot)
         print("peak RSS KiB", {n: int(next(line.split()[1] for line in
               Path(f"/proc/{pid}/status").read_text().splitlines()
               if line.startswith("VmHWM:"))) for n, pid in pids.items()}, flush=True)

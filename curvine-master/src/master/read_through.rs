@@ -39,10 +39,8 @@ struct Entry {
 /// Earlier attempts cannot release a successor for the same target.
 pub struct Grants {
     capacity: usize,
-    // Entries stay in issuance order for the full replay window. The use
-    // deadline is independent and may become shorter on later grants.
+    // One fixed lifetime keeps writer and replay deadlines in issuance order.
     ttl: Duration,
-    use_ttl: Duration,
     byte_limit: usize,
     charged: usize,
     entries: HashMap<String, Entry>,
@@ -59,7 +57,6 @@ impl Grants {
         Some(Self {
             capacity,
             ttl,
-            use_ttl: ttl,
             byte_limit: usize::MAX,
             charged: 0,
             entries: HashMap::new(),
@@ -161,11 +158,12 @@ impl Grants {
         };
         self.requests.insert(key, ticket.clone());
         self.paths.insert(req.path.clone(), ticket.clone());
-        self.expiry.push_back((now + self.ttl, ticket.clone()));
+        let until = now + self.ttl;
+        self.expiry.push_back((until, ticket.clone()));
         self.entries.insert(
             ticket,
             Entry {
-                until: now + self.use_ttl,
+                until,
                 charge,
                 request: req.clone(),
                 principal: principal.into(),
@@ -212,14 +210,18 @@ mod tests {
             ..Default::default()
         };
         let a = g.issue(start, "c", &r, 1, "s").unwrap();
-        g.use_ttl = Duration::from_secs(5);
         r.request_id = 2;
         r.path = "/b".into();
         let b = g.issue(start, "c", &r, 1, "s").unwrap();
-        let later = start + Duration::from_secs(6);
-        assert!(g.claim(later, &b.ticket, "c", 1, "s", 0).is_err());
-        assert!(g.claim(later, &a.ticket, "c", 1, "s", 0).is_ok());
-        assert_eq!(g.issue(later, "c", &r, 1, "s"), Err(Outcome::RtStale));
+        let later = start + Duration::from_secs(30);
+        let before = later - Duration::from_nanos(1);
+        assert_eq!(g.issue(before, "c", &r, 1, "s").unwrap().ticket, b.ticket);
+        assert!(g.claim(before, &a.ticket, "c", 1, "s", 0).is_ok());
+        assert_eq!(
+            g.claim(later, &b.ticket, "c", 1, "s", 0),
+            Err(Outcome::RtStale)
+        );
+        assert!(g.entries.is_empty());
         for i in 3..5000 {
             r.request_id = i;
             r.path = format!("/{i}");
@@ -234,7 +236,7 @@ mod tests {
         assert_eq!(g.issue(later, "c", &r, 1, "s"), Err(Outcome::RtBusy));
         let end = later + Duration::from_secs(31);
         g.expire(end);
-        assert_eq!(g.entries.len(), 4999 - 256);
+        assert_eq!(g.entries.len(), 4997 - 256);
         for _ in 0..20 {
             g.expire(end);
         }

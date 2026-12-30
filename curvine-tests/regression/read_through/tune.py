@@ -16,7 +16,7 @@ from urllib.parse import urljoin
 EXAMPLE = Path(__file__).with_name("tuning.toml")
 RANGES = {
     "grants": (256, 131072),
-    "grant_ttl_s": (5, 30),
+    "grant_ttl_s": (30, 30),
     "grant_mib": (8, 512),
     "fill_replays": (256, 131072),
     "done_records": (256, 131072),
@@ -48,7 +48,7 @@ def validate(text):
         raise ValueError("invalid pause or cluster")
     for name, (lo, hi) in RANGES.items():
         if type(cfg[name]) is not int or not lo <= cfg[name] <= hi:
-            raise ValueError(name)
+            raise ValueError(f"{name} must be an integer in {lo}..{hi}")
     if cfg["worker_connections"] < cfg["worker_reads"] or cfg["done_records"] < cfg["global_writers"]:
         raise ValueError("incompatible limits")
     return cfg
@@ -109,7 +109,8 @@ def healthy_leader(urls, text):
         raise ValueError("mixed revisions or config error")
     leader = roles.index("Active")
     gauges = state(metrics[leader])
-    if (gauges.get("rpc_sample_valid") != 1 or gauges.get("overloaded") != 0
+    if (gauges.get("fill_halted") != 0 or gauges.get("fill_halt_reason") != 0
+            or gauges.get("rpc_sample_valid") != 1 or gauges.get("overloaded") != 0
             or gauges.get("lag_entries", float("inf")) >= validate(text)["raft_lag_entries"]
             or gauges.get("rpc_above_threshold", float("inf")) * 100 > gauges.get("rpc_samples", 0)):
         raise ValueError("need a healthy leader RPC window before increasing load")
